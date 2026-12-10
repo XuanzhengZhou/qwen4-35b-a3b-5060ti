@@ -194,7 +194,8 @@ CPU 强（16 核以上、内存带宽高）可以试 `0.6–0.7`；CPU 弱就降
 - `allowed-host`：服务端校验 `Host` 头，防 DNS rebinding。用 Tailscale MagicDNS、
   反向代理、自定义域名时，把域名加进去。
 - `cors-origin`：浏览器前端跨域调用 `/v1/*` 时加来源，例如 `["http://localhost:3000"]`。
-- `api-key`：对外监听时必设；本机自用可以不设。
+- `api-key`：对外监听时必设；本机自用可以不设。它**只能**通过命令行或 `--api-key-file` 传入，不能写进 `config.json`。
+  安装脚本会存到 `secrets/api-key`（600），启动时自动带 `--api-key-file`。
 
 ## 6. 常见场景配方
 

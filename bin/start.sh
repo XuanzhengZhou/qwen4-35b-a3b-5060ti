@@ -48,6 +48,9 @@ if ! ulimit -l unlimited 2>/dev/null; then
 fi
 
 start_cmd=("$VENV/bin/python" -m serve.server --engine-bin "$RUNTIME/bin/basalt" --config "$CONFIG")
+if [[ -f "$ROOT/secrets/api-key" ]]; then
+  start_cmd+=(--api-key-file "$ROOT/secrets/api-key")
+fi
 
 if (( foreground )); then
   info "前台启动（Ctrl-C 停止）"

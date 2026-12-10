@@ -189,6 +189,17 @@ else
   detail "未安装 systemd 服务（可用 ./install.sh --service）"
 fi
 
+if [[ -f "$ROOT/secrets/api-key" ]]; then
+  perm="$(stat -c%a "$ROOT/secrets/api-key" 2>/dev/null || echo '?')"
+  if [[ "$perm" == "600" ]]; then
+    pass "API Key 文件存在且权限为 600"
+  else
+    warnc "API Key 文件权限是 $perm，建议 chmod 600"
+  fi
+else
+  detail "未设置 API Key（默认只监听 127.0.0.1 时没问题）"
+fi
+
 if is_healthy; then
   pass "健康检查通过：$(api_base)/health"
   detail "$(health_body)"

@@ -35,7 +35,7 @@ else
 fi
 
 section "删除文件"
-targets=("$RUNTIME" "$VENV" "$ROOT/logs" "$ROOT/run" "$ROOT/results" "$ROOT/.cache")
+targets=("$RUNTIME" "$VENV" "$ROOT/logs" "$ROOT/run" "$ROOT/results" "$ROOT/.cache" "$ROOT/secrets")
 if [[ -f "$ROOT/config.json" ]]; then targets+=("$ROOT/config.json"); fi
 if [[ -f "$ROOT/env.sh" ]]; then targets+=("$ROOT/env.sh"); fi
 

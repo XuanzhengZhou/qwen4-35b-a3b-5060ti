@@ -214,6 +214,11 @@ cp config/full.json config.json
   ./install.sh --host 0.0.0.0 --api-key 'sk-local-换成随机串'
   ```
 
+  安装脚本会把 Key 写到 `secrets/api-key`（目录 700、文件 600），
+  启动时用 `--api-key-file` 传给引擎。**Basalt 不允许把 `api-key` 写进
+  `config.json`**，写了会拒绝启动。
+
+
 - 反向代理 / Tailscale MagicDNS 访问时，服务端会校验 `Host` 头（防 DNS rebinding）。
   在 `config.json` 加：
 
@@ -223,4 +228,4 @@ cp config/full.json config.json
   }
   ```
 
-- `config.json` 和 `env.sh` 由安装脚本写成 `600`，服务进程 `UMask=0077`。
+- `config.json`、`env.sh`、`secrets/api-key` 都由安装脚本写成 `600`，服务进程 `UMask=0077`。

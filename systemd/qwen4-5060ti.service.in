@@ -9,7 +9,7 @@ Type=simple
 WorkingDirectory=@ROOT@
 EnvironmentFile=@ROOT@/env.sh
 Environment=PYTHONUNBUFFERED=1
-ExecStart=@ROOT@/.venv/bin/python -m serve.server --engine-bin @ROOT@/runtime/bin/basalt --config @ROOT@/config.json
+ExecStart=@ROOT@/.venv/bin/python -m serve.server --engine-bin @ROOT@/runtime/bin/basalt --config @ROOT@/config.json@API_KEY_ARG@
 
 # 模型常驻：崩溃后自动拉起
 Restart=always

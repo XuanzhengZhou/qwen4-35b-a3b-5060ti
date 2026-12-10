@@ -14,6 +14,7 @@
 /env.sh
 /logs/
 /run/
+/secrets/
 /results/
 *.log
 *.pid

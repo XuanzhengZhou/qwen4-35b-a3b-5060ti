@@ -51,6 +51,11 @@ printf '  KV        %s（GPU 常驻 %s cells）\n' \
   "$(config_get models.0.kv 2>/dev/null || echo '?')" \
   "$(config_get models.0.kv-resident 2>/dev/null || echo '?')"
 printf '  PLE       %s\n' "$(config_get engine.ple-io 2>/dev/null || echo '?')"
+if [[ -f "$ROOT/secrets/api-key" ]]; then
+  printf '  鉴权      开启（secrets/api-key）\n'
+else
+  printf '  鉴权      关闭\n'
+fi
 
 # ---- 硬件 ----
 if gpu="$(nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu \

@@ -9,7 +9,8 @@ export BASALT_ROOT="$ROOT"
 # shellcheck source=bin/common.sh
 source "$ROOT/bin/common.sh"
 
-BASALT_VERSION="0.7.2"
+PINNED_VERSION="0.7.2"
+BASALT_VERSION="$PINNED_VERSION"
 BASALT_SHA256="2fea0afddfc95f6860628905c8001d6bb1e65e4514ff6e923c8cc241346aa04d"
 MODEL_REPO="jesdga/Qwen4-35B-A3B-Basalt"
 MODEL_FILE="Qwen4-35B-A3B-NVFP4.basalt"
@@ -86,7 +87,10 @@ while [[ $# -gt 0 ]]; do
     --hf-mirror) hf_mirror="${2:?}"; shift 2 ;;
     --model-path) model_path="${2:?}"; shift 2 ;;
     --runtime-archive) runtime_archive="${2:?}"; shift 2 ;;
-    --basalt-version) BASALT_VERSION="${2:?}"; BASALT_SHA256=""; shift 2 ;;
+    --basalt-version)
+      BASALT_VERSION="${2:?}"
+      if [[ "$BASALT_VERSION" != "$PINNED_VERSION" ]]; then BASALT_SHA256=""; fi
+      shift 2 ;;
     --alias) alias_name="${2:?}"; shift 2 ;;
     --host) host="${2:?}"; shift 2 ;;
     --port) port="${2:?}"; shift 2 ;;
@@ -419,18 +423,17 @@ write_config() {
   [[ -f "$ROOT/config/$profile.json" ]] || die "缺少配置档：config/$profile.json"
   mkdir -p "$ROOT/cache"
   python3 - "$ROOT/config/$profile.json" "$ROOT/config.json" "$ROOT" "$MODEL_FILE" \
-    "$alias_name" "$host" "$port" "$gpu" "$api_key" <<'PY'
+    "$alias_name" "$host" "$port" "$gpu" <<'PY'
 import json
 import os
 import sys
 
-src, dst, root, model_file, alias, host, port, gpu, api_key = sys.argv[1:10]
+src, dst, root, model_file, alias, host, port, gpu = sys.argv[1:9]
 with open(src, encoding="utf-8") as fh:
     cfg = json.load(fh)
 cfg["server"]["host"] = host
 cfg["server"]["port"] = int(port)
-if api_key:
-    cfg["server"]["api-key"] = api_key
+# api-key 只能走命令行 / --api-key-file，不能写进配置文件（Basalt 会拒绝启动）。
 model = cfg["models"][0]
 model["alias"] = alias
 model["gpu"] = str(gpu)
@@ -440,6 +443,7 @@ with open(dst, "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, ensure_ascii=False, indent=2)
     fh.write("\n")
 PY
+  chmod 600 "$ROOT/config.json"
   ok "config.json（$(config_get engine.ple-io)，max-context=$(config_get models.0.max-context)）"
 }
 
@@ -457,17 +461,31 @@ write_env() {
   ok "env.sh"
 }
 
+write_api_key() {
+  local dir="$ROOT/secrets" file="$ROOT/secrets/api-key"
+  if [[ -n "$api_key" ]]; then
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    printf '%s\n' "$api_key" > "$file"
+    chmod 600 "$file"
+    ok "API Key 已写入 secrets/api-key（权限 600）"
+  elif [[ -f "$file" ]]; then
+    info "沿用已有的 secrets/api-key"
+  fi
+}
+
 render_service() {
   local template="$ROOT/systemd/qwen4-5060ti.service.in"
-  local out="$1"
+  local out="$1" key_file="${2:-}"
   [[ -f "$template" ]] || die "缺少 systemd 模板 $template"
-  python3 - "$template" "$out" "$ROOT" <<'PY'
+  python3 - "$template" "$out" "$ROOT" "$key_file" <<'PY'
 import sys
 
-template, out, root = sys.argv[1:4]
+template, out, root, key_file = sys.argv[1:5]
 with open(template, encoding="utf-8") as fh:
     text = fh.read()
 text = text.replace("@ROOT@", root)
+text = text.replace("@API_KEY_ARG@", (" --api-key-file " + key_file) if key_file else "")
 with open(out, "w", encoding="utf-8") as fh:
     fh.write(text)
 PY
@@ -477,8 +495,10 @@ install_service() {
   section "安装 systemd 用户服务"
   systemd_user_ok || die "没有可用的 systemd 用户会话"
   local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  local key_file=""
   mkdir -p "$unit_dir"
-  render_service "$unit_dir/$UNIT_NAME"
+  if [[ -f "$ROOT/secrets/api-key" ]]; then key_file="$ROOT/secrets/api-key"; fi
+  render_service "$unit_dir/$UNIT_NAME" "$key_file"
   systemctl --user daemon-reload
   systemctl --user enable "$UNIT_NAME" >/dev/null
   if unit_active; then
@@ -507,6 +527,11 @@ summary() {
   detail "模型     $MODELS/$MODEL_FILE"
   detail "配置     $ROOT/config.json（$profile 档）"
   detail "API      $(api_base)/v1"
+  if [[ -f "$ROOT/secrets/api-key" ]]; then
+    detail "鉴权     开启（secrets/api-key，Bearer / x-api-key）"
+  else
+    detail "鉴权     关闭（默认仅本机可访问）"
+  fi
   echo
   if (( do_service )); then
     echo "服务已在后台运行。常用命令："
@@ -559,6 +584,7 @@ if [[ -n "$extra_libs" ]]; then export LD_LIBRARY_PATH="$extra_libs${LD_LIBRARY_
 
 install_model
 write_config
+write_api_key
 
 if (( do_service )); then
   install_service

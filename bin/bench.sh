@@ -19,6 +19,7 @@ if ! is_healthy; then
 fi
 
 args=(--base "$(api_base)")
-key="$(config_get server.api-key 2>/dev/null || true)"
+key=""
+if [[ -f "$ROOT/secrets/api-key" ]]; then IFS= read -r key < "$ROOT/secrets/api-key" || true; fi
 if [[ -n "$key" ]]; then args+=(--api-key "$key"); fi
 exec "$python_bin" "$ROOT/scripts/bench.py" "${args[@]}" "$@"
