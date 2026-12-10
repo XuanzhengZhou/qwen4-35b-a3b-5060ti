@@ -31,7 +31,7 @@ if unit_installed; then
 elif pid="$(server_pid)"; then
   printf '  PID       %s（pidfile）\n' "$pid"
   rss="$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status" 2>/dev/null || true)"
-  [[ -n "$rss" ]] && printf '  RSS       %s\n' "$(human_gib "$rss")"
+  if [[ -n "$rss" ]]; then printf '  RSS       %s\n' "$(human_gib "$rss")"; fi
 else
   printf '  进程      未运行\n'
 fi

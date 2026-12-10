@@ -20,11 +20,11 @@ done
 
 if unit_installed; then
   args=(--user -u "$UNIT_NAME" -n "$lines" --no-pager)
-  (( follow )) && args+=(-f)
+  if (( follow )); then args+=(-f); fi
   exec journalctl "${args[@]}" -o cat
 fi
 
 [[ -f "$LOG_FILE" ]] || die "还没有日志：$LOG_FILE（服务启动后生成）"
 args=(-n "$lines")
-(( follow )) && args+=(-f)
+if (( follow )); then args+=(-f); fi
 exec tail "${args[@]}" "$LOG_FILE"

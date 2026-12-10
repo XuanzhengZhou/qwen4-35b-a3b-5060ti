@@ -255,7 +255,10 @@ CPU 强（16 核以上、内存带宽高）可以试 `0.6–0.7`；CPU 弱就降
 ./install.sh --model-path /data/models/Another-Qwen4-Pack.basalt --skip-runtime --skip-model
 ```
 
-然后**手动改** `config.json`：
+`install.sh` 会用目标文件名生成模型路径和独立的缓存目录（例如
+`cache/Another-Qwen4-Pack`），避免不同权重共用同一份 KV。
+
+如果是手工改 `config.json`，两行都要改：
 
 ```json
 "model": "/data/models/Another-Qwen4-Pack.basalt",

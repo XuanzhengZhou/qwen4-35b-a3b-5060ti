@@ -43,7 +43,7 @@ Qwen4-35B-A3B 是 **35B 总参数、3B 激活** 的 MoE：每个 token 只走 8/
 但权重仍有 32 GiB，塞不进 16 GB 显存。Basalt 的做法是：
 
 - **热专家常驻显存，冷专家留在内存**，按路由统计每轮自适应换入（`adapt-swaps`）；
-- **PLe 逐层嵌入表**（10.7 GiB，占包体三分之一）放内存或按需读盘；
+- **PLE 逐层嵌入表**（10.7 GiB，占包体三分之一）放内存或按需读盘；
 - **KV int8 + 1M 位置池**，1M 上下文的 KV 只占约 2 GiB 显存；
 - **DFlash 2 块级投机解码**，一次起草 7 token，结构化输出（JSON、工具调用）提速最明显。
 
@@ -72,7 +72,7 @@ Basalt 的原生 NVFP4 包 + 自适应专家换入是「装完就能用」的那
 > **Ubuntu 22.04 不行**：Basalt 发行包要求 glibc 2.38 和 `GLIBCXX_3.4.32`，22.04 只有 glibc 2.35。
 > 请升级到 24.04，或用 Basalt 官方容器镜像。
 >
-> **不是 50 系卡不行**：Basalt 只为 Blackwell（sm_120）编译，RTX 40/30 系无法使用。
+> **不是 Blackwell 不行**：Basalt 只为 sm_120（RTX 50 系 / RTX PRO Blackwell）编译，RTX 40/30 系无法使用。
 >
 > **Windows**：Basalt 支持 Windows x64，但本仓库的脚本只针对 Linux。Windows 用户请直接看
 > [Basalt 上游文档](https://github.com/jesdga95/basalt/blob/main/docs/platforms.md)。
@@ -212,7 +212,7 @@ print(resp.choices[0].message.content)
 切换档位（会重写 `config.json`，不动模型）：
 
 ```bash
-./install.sh --profile standard --skip-runtime --skip-model
+./install.sh --profile standard --skip-runtime --skip-deps --skip-model
 ./bin/stop.sh && ./bin/start.sh
 ```
 
@@ -288,6 +288,7 @@ print(resp.choices[0].message.content)
 | 停止服务卡住 | **不要 kill -9**；见 [docs/troubleshooting.md](docs/troubleshooting.md) 第 4 节 |
 | 视频输入不可用 | `sudo apt install ffmpeg`，Basalt 运行时加载共享库 |
 | 下载慢 / 断 | 换 `--source modelscope` 或 `--hf-mirror`；直接重跑会续传 |
+| `Invalid port: ':1]'` | `NO_PROXY` 里的 `[::1]` 让 httpx 解析失败；脚本会自动清洗，手工安装时改成 `::1` |
 
 完整排障手册：[docs/troubleshooting.md](docs/troubleshooting.md)
 
@@ -316,7 +317,7 @@ print(resp.choices[0].message.content)
 ./bin/stop.sh && ./bin/start.sh
 ```
 
-模型包升级只需 `--model-path` 指向新包，并换一个 `conversation-cache-dir`（避免不同权重复用同一份 KV 缓存）。
+模型包升级只需 `--model-path` 指向新包；安装脚本会用新文件名生成独立的 `conversation-cache-dir`，避免不同权重复用同一份 KV 缓存。
 具体做法见 [docs/tuning.md](docs/tuning.md) 第 7 节。
 
 ---

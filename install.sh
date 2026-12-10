@@ -105,6 +105,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# 复用已有权重时，用目标文件名作为模型名，缓存目录也随之区分，
+# 避免不同权重包共用同一份会话 KV。
+if [[ -n "$model_path" ]]; then
+  MODEL_FILE="$(basename "$model_path")"
+fi
+
 case "$source_name" in hf|modelscope|none) ;; *) die "--source 只能是 hf、modelscope 或 none" ;; esac
 case "$profile" in auto|lite|standard|full) ;; *) die "--profile 只能是 auto、lite、standard 或 full" ;; esac
 [[ "$port" =~ ^[0-9]+$ ]] || die "--port 必须是数字"
@@ -221,6 +227,17 @@ print_plan() {
 
 # ---- 下载与校验 -----------------------------------------------------------
 
+# huggingface_hub 1.x 用 httpx，某些发行版的 NO_PROXY 含 "[::1]" 会让它把
+# 方括号当成端口分隔符，报 Invalid port: ':1]'。去掉括号即可。
+sanitize_no_proxy() {
+  local value="${NO_PROXY:-${no_proxy:-}}"
+  [[ -n "$value" ]] || return 0
+  if [[ "$value" == *"["* ]]; then
+    value="${value//\[/}"; value="${value//\]/}"
+    export NO_PROXY="$value" no_proxy="$value"
+  fi
+}
+
 download() {
   local url="$1" out="$2"
   info "下载 $url"
@@ -313,7 +330,7 @@ ensure_cuda_libs() {
     return 0
   fi
   for d in /usr/local/cuda/lib64 /usr/local/cuda/targets/x86_64-linux/lib /usr/local/cuda-13*/lib64; do
-    [[ -e "$d/libcublas.so.13" ]] && dirs+=("$d")
+    if [[ -e "$d/libcublas.so.13" ]]; then dirs+=("$d"); fi
   done
   if (( ${#dirs[@]} > 0 )); then
     printf '%s\n' "${dirs[0]}"
@@ -372,7 +389,7 @@ install_model() {
 
   case "$source_name" in
     hf)
-      [[ -n "$hf_mirror" ]] && export HF_ENDPOINT="$hf_mirror"
+      if [[ -n "$hf_mirror" ]]; then export HF_ENDPOINT="$hf_mirror"; fi
       if [[ -x "$VENV/bin/hf" ]]; then
         "$VENV/bin/hf" download "$MODEL_REPO" "$MODEL_FILE" --local-dir "$MODELS"
       else
@@ -380,7 +397,7 @@ install_model() {
       fi
       ;;
     modelscope)
-      "$VENV/bin/modelscope" download --model "$MODEL_REPO" "$MODEL_FILE" --local_dir "$MODELS"
+      "$VENV/bin/modelscope" download "$MODEL_REPO" "$MODEL_FILE" --local-dir "$MODELS"
       ;;
     none)
       warn "跳过模型下载（--source none）"; return 0 ;;
@@ -511,6 +528,7 @@ summary() {
 
 trap 'fail "安装失败。修复后可直接重跑本脚本，已完成的步骤会跳过。"' ERR
 
+sanitize_no_proxy
 preflight
 print_plan
 
