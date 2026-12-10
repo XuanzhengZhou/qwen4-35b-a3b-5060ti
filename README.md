@@ -1,0 +1,333 @@
+# Qwen4-35B-A3B on RTX 5060 Ti 16GB
+
+> 在**单张 16 GB 的 RTX 5060 Ti** 上跑 Qwen4-35B-A3B：1M 上下文、NVFP4 权重、DFlash 2 投机解码，
+> 对外提供 OpenAI / Anthropic 兼容 API。三条命令开箱即用。
+
+[![CI](https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti/actions/workflows/ci.yml/badge.svg)](https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+```bash
+git clone https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti.git
+cd qwen4-35b-a3b-5060ti
+./install.sh && ./bin/start.sh
+```
+
+首次会下载约 **34.4 GB** 权重（断点续传）和 **83 MB** 运行时，然后加载约 **25 秒**。
+装完打开 `http://127.0.0.1:8091/` 就有 Web UI。
+
+---
+
+## 实测数据
+
+测试机：RTX 5060 Ti 16 GB（180 W）、驱动 580.178.04、AMD EPYC（192 线程）、62 GB 内存、NVMe。
+配置：`config/full.json`（1M 上下文、KV int8、DFlash 2 `spec=8`），Basalt v0.7.1 实测，v0.7.2 为当前默认。
+
+| 项目 | 实测值 | 条件 |
+|---|---:|---|
+| 解码速度（长生成） | **145–152 tok/s** | 1M 配置，单请求，生成到 2.5 万 token |
+| 解码速度（短问答） | **202–275 tok/s** | 24 题评测，temperature 0 |
+| 64K 预填 | **8,127–8,576 tok/s** | 66,617 token，TTFT 7.8–8.2 s |
+| 1M 检索预填 | **4,700.9 tok/s** | 1,045,163 token，TTFT 222.45 s |
+| 模型加载 | **约 24 s / 19.4 GiB** | 10.7 GiB 进显存，8.9 GiB 在主机 |
+| 显存占用 | **15.2 / 16.0 GB** | 权重 10.7 + KV 2.0 + 运行时与预留 |
+| 服务内存 | **约 50 GB** | 1M 档；32 GB 内存请用 `lite` 档 |
+
+> **预填速度高度依赖 CPU**。`prefill-cpu-share: 0.5` 会把一半专家计算放在 CPU 上；上表的 8k tok/s 是
+> 192 线程 EPYC 的成绩，桌面 8 核会明显更低。解码速度受影响较小，因为每 token 只激活 3B 参数。
+
+---
+
+## 为什么是这套组合
+
+Qwen4-35B-A3B 是 **35B 总参数、3B 激活** 的 MoE：每个 token 只走 8/256 个专家，算力需求接近 3B 模型，
+但权重仍有 32 GiB，塞不进 16 GB 显存。Basalt 的做法是：
+
+- **热专家常驻显存，冷专家留在内存**，按路由统计每轮自适应换入（`adapt-swaps`）；
+- **PLe 逐层嵌入表**（10.7 GiB，占包体三分之一）放内存或按需读盘；
+- **KV int8 + 1M 位置池**，1M 上下文的 KV 只占约 2 GiB 显存；
+- **DFlash 2 块级投机解码**，一次起草 7 token，结构化输出（JSON、工具调用）提速最明显。
+
+结果就是：**16 GB 单卡 + 64 GB 内存** 可以跑 1M 上下文，代价是预填要借 CPU 和内存带宽。
+
+对比 vLLM / SGLang：它们当然更强，但在这张 16 GB 卡上跑 35B 需要 3-bit 级量化、CPU offload 和大量调参。
+Basalt 的原生 NVFP4 包 + 自适应专家换入是「装完就能用」的那一档。要多并发、多卡、吞吐优先，请右转 vLLM/SGLang。
+
+**适合**：个人编码助手、长文档/长仓库问答、本地隐私场景、单用户 Agent。
+**不适合**：多租户、高并发、弱 CPU 上追求极致预填速度。
+
+---
+
+## 硬件与系统要求
+
+| 项目 | 最低 | 推荐 |
+|---|---|---|
+| GPU | RTX 5060 Ti 16 GB（Blackwell sm_120） | 同左 |
+| 驱动 | **580.95.05**（R580） | 580.178+ |
+| 系统 | Ubuntu 24.04（glibc ≥ 2.38） | Ubuntu 24.04 / 25.04 |
+| 内存 | 32 GB（`lite` 档） | **64 GB**（`full` 档 / 1M） |
+| 磁盘 | 55 GB NVMe | 100 GB NVMe |
+| CPU | 8 核 | 16 核以上（预填更快） |
+| CUDA | 13 运行库（脚本可免 root 装进 venv） | CUDA Toolkit 13 |
+
+> **Ubuntu 22.04 不行**：Basalt 发行包要求 glibc 2.38 和 `GLIBCXX_3.4.32`，22.04 只有 glibc 2.35。
+> 请升级到 24.04，或用 Basalt 官方容器镜像。
+>
+> **不是 50 系卡不行**：Basalt 只为 Blackwell（sm_120）编译，RTX 40/30 系无法使用。
+>
+> **Windows**：Basalt 支持 Windows x64，但本仓库的脚本只针对 Linux。Windows 用户请直接看
+> [Basalt 上游文档](https://github.com/jesdga95/basalt/blob/main/docs/platforms.md)。
+
+---
+
+## 三步开跑
+
+### 1. 体检（可选，但建议）
+
+```bash
+./install.sh --check
+```
+
+会检查显卡、驱动、glibc、Python、内存、磁盘，并告诉你自动选哪一档配置。**不改任何文件**。
+
+### 2. 安装
+
+```bash
+./install.sh
+```
+
+做四件事：
+
+1. 下载 Basalt v0.7.2 到 `runtime/`，校验 SHA-256；
+2. 建 `.venv` 并装依赖；系统没有 CUDA 13 库时自动 `pip install nvidia-cublas`（不需要 root）；
+3. 从 Hugging Face 下载 `Qwen4-35B-A3B-NVFP4.basalt`（34.4 GB，可断点续传）；
+4. 按内存大小生成 `config.json`（见下方档位表）和 `env.sh`。
+
+**国内网络**可以换源：
+
+```bash
+./install.sh --source modelscope          # 从 ModelScope 下模型
+# 或
+./install.sh --hf-mirror https://hf-mirror.com
+# pip 慢的话
+./install.sh --pip-index https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+**已经有模型**（比如从别的机器拷过来）就不要再下 34 GB：
+
+```bash
+./install.sh --model-path /data/models/Qwen4-35B-A3B-NVFP4.basalt
+```
+
+**离线安装**：把 GitHub Release 的 `basalt-v0.7.2-linux-x64.tar.gz` 和模型文件带进来，
+
+```bash
+./install.sh --runtime-archive ./basalt-v0.7.2-linux-x64.tar.gz \
+             --model-path ./Qwen4-35B-A3B-NVFP4.basalt
+```
+
+### 3. 启动
+
+```bash
+./bin/start.sh          # 后台启动，等到 /health 就绪才返回
+./bin/status.sh         # 看状态
+./bin/bench.sh --smoke  # 跑 chat / JSON / 工具调用冒烟
+```
+
+想开机自启，用 systemd 用户服务（推荐，附带 `LimitMEMLOCK=infinity` 和 `MemorySwapMax=0`）：
+
+```bash
+./install.sh --service
+```
+
+服务名 `qwen4-5060ti.service`，日志用 `./bin/logs.sh -f`。
+
+---
+
+## 验证服务
+
+```bash
+curl -s http://127.0.0.1:8091/health
+# {"status":"ok","max_context":1048576,"model":"qwen4-35b-a3b","loaded":true,...}
+
+curl -s http://127.0.0.1:8091/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"用一句话介绍你自己"}],"max_tokens":128}'
+```
+
+> 本机如果配了 `http_proxy`，curl 访问 127.0.0.1 要加 `--noproxy '*'`，否则请求会被代理劫持。
+
+Web UI 直接打开：<http://127.0.0.1:8091/>
+
+---
+
+## 接入客户端
+
+OpenAI 兼容客户端统一填：
+
+| 字段 | 值 |
+|---|---|
+| Base URL | `http://127.0.0.1:8091/v1` |
+| API Key | 没设 `--api-key` 时随便填一个非空值（如 `local`） |
+| Model | `qwen4-35b-a3b` |
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8091/v1", api_key="local")
+resp = client.chat.completions.create(
+    model="qwen4-35b-a3b",
+    messages=[{"role": "user", "content": "把这段代码改成异步的：..."}],
+)
+print(resp.choices[0].message.content)
+```
+
+常用客户端：
+
+- **Open WebUI**：设置 → 连接 → OpenAI API，URL 填 `http://host.docker.internal:8091/v1`（Docker 内）或 `http://127.0.0.1:8091/v1`（本机）。
+- **Cherry Studio / Chatbox / LobeChat**：选 OpenAI 兼容，按上表填。
+- **Claude Code / Anthropic SDK**：Basalt 同时提供 Anthropic API，`ANTHROPIC_BASE_URL=http://127.0.0.1:8091`。
+  不同客户端对 `model` 字段要求不同，遇到 400 就改用 OpenAI 兼容端点。
+- **局域网 / 手机**：
+
+  ```bash
+  ./install.sh --host 0.0.0.0 --api-key sk-local-change-me
+  ```
+
+  然后用 `http://<机器IP>:8091/v1`，API Key 填 `sk-local-change-me`。
+
+更完整的客户端示例见 [docs/clients.md](docs/clients.md)。
+
+---
+
+## 三档配置
+
+`install.sh` 会按物理内存自动选档；也可以 `--profile lite|standard|full` 手动指定。
+
+| 档位 | 内存 | 上下文 | PLE | 专家 | 适用 |
+|---|---|---:|---|---|---|
+| `lite` | 32 GB | 131,072 | 按需读盘 | mmap，不常驻 | 小内存游戏机；预填慢一些 |
+| `standard` | 44–59 GB | 262,144 | 内存常驻 | 常驻内存 | 48 GB 机器，长上下文 |
+| `full` | **60 GB+** | **1,048,576** | 内存常驻 | 常驻内存 | 本仓库的推荐配置 |
+
+切换档位（会重写 `config.json`，不动模型）：
+
+```bash
+./install.sh --profile standard --skip-runtime --skip-model
+./bin/stop.sh && ./bin/start.sh
+```
+
+**显存/内存账本**（`full` 档）：
+
+| 资源 | 占用 | 说明 |
+|---|---:|---|
+| 显存 · 权重 | 10.7 GiB | 热专家 + 稠密投影 + 输出头 |
+| 显存 · KV 池 | 2.0 GiB | 1M 位置，int8 |
+| 显存 · 运行时/预留 | ~2.3 GiB | CUDA graphs、视觉动态借用、`vram-reserve-mib: 1024` |
+| 内存 · 专家常驻 | 16.2 GiB | GPU 放不下的专家 |
+| 内存 · PLE 表 | 10.7 GiB | `ple-io: ram`，mlock |
+| 内存 · 其他 | ~20 GiB | 权重映射、KV 换页、缓存、Python |
+
+> 1M 上下文本身只占约 2 GiB KV，真正吃内存的是 **专家常驻 + PLE**。
+> 32 GB 机器用 `lite`：PLE 改为按需读盘、专家走 mmap，峰值内存能压到 20 GB 出头。
+
+每个参数的取舍见 [docs/tuning.md](docs/tuning.md)。
+
+---
+
+## 常用命令
+
+| 命令 | 作用 |
+|---|---|
+| `./install.sh --check` | 只体检，不改文件 |
+| `./install.sh` | 安装 / 修复 / 增量重跑 |
+| `./install.sh --service` | 安装并启用开机自启 |
+| `./bin/start.sh` | 后台启动并等到就绪 |
+| `./bin/start.sh --fg` | 前台运行，Ctrl-C 停 |
+| `./bin/stop.sh` | 优雅停止（TERM + 最多等 300 s，**绝不 kill -9**） |
+| `./bin/status.sh` | 服务、显存、内存、健康状态 |
+| `./bin/logs.sh -f` | 实时日志 |
+| `./bin/doctor.sh` | 完整自检 + 修复建议 |
+| `./bin/bench.sh` | 基准（chat / JSON / 工具 / 8K 预填） |
+| `./bin/bench.sh --smoke` | 只跑功能冒烟 |
+| `./uninstall.sh` | 卸载运行时，保留模型 |
+| `./uninstall.sh --purge` | 连模型一起删 |
+
+`make` 也有同样的快捷目标：`make check / install / start / status / bench / doctor`。
+
+---
+
+## 目录结构
+
+```text
+.
+├── install.sh              # 一键安装 / 体检 / 选档
+├── uninstall.sh
+├── bin/                    # start、stop、status、logs、doctor、bench
+├── config/                 # full / standard / lite 三档模板
+├── systemd/                # systemd 用户服务模板
+├── scripts/bench.py        # 冒烟 + 基准（纯标准库）
+├── docs/                   # 安装、调优、排障、基准、客户端
+├── runtime/                # 生成：Basalt 运行时（不入库）
+├── models/                 # 生成：34.4 GB 权重（不入库）
+├── .venv/                  # 生成：Python 环境（不入库）
+├── config.json             # 生成：本机配置（不入库）
+└── env.sh                  # 生成：LD_LIBRARY_PATH 等（不入库）
+```
+
+---
+
+## 出问题了先看这里
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `version 'GLIBC_2.38' not found` | 系统是 Ubuntu 22.04；升级到 24.04 或用容器 |
+| `libcublas.so.13: cannot open` | 重跑 `./install.sh`，会装 pip 版 CUDA 13 库 |
+| 加载到一半进程被 Killed | 内存不足；换 `lite` 档、关掉浏览器/IDE，或加内存 |
+| 启动后输出循环 / 乱码 | 驱动 bug；升级到 580.178+（615.71.09 之前的 615 有已知问题） |
+| 浏览器/反代报 `refused Host '...'` | 在 `config.json` 的 `server.allowed-host` 里加域名 |
+| 停止服务卡住 | **不要 kill -9**；见 [docs/troubleshooting.md](docs/troubleshooting.md) 第 4 节 |
+| 视频输入不可用 | `sudo apt install ffmpeg`，Basalt 运行时加载共享库 |
+| 下载慢 / 断 | 换 `--source modelscope` 或 `--hf-mirror`；直接重跑会续传 |
+
+完整排障手册：[docs/troubleshooting.md](docs/troubleshooting.md)
+
+---
+
+## 文档
+
+- [安装与离线部署](docs/install.md)
+- [它是怎么塞进 16 GB 的](docs/architecture.md)
+- [参数调优与显存/内存账本](docs/tuning.md)
+- [故障排查](docs/troubleshooting.md)
+- [基准测试方法与数据](docs/benchmarks.md)
+- [客户端接入示例](docs/clients.md)
+
+---
+
+## 升级与回滚
+
+```bash
+# 升级 Basalt 运行时（模型不动）
+./install.sh --basalt-version 0.7.2 --skip-model
+
+# 回滚到旧版本
+./install.sh --basalt-version 0.7.1 --skip-model
+
+./bin/stop.sh && ./bin/start.sh
+```
+
+模型包升级只需 `--model-path` 指向新包，并换一个 `conversation-cache-dir`（避免不同权重复用同一份 KV 缓存）。
+具体做法见 [docs/tuning.md](docs/tuning.md) 第 7 节。
+
+---
+
+## 许可与致谢
+
+本仓库只包含部署脚本、配置和文档，**不包含模型权重，也不包含 Basalt 二进制**。
+
+- [Basalt](https://github.com/jesdga95/basalt)：MIT，Copyright (c) 2026 Jesús Gulfo。没有它就没有 16 GB 单卡跑 35B 这件事。
+- [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)：Apache-2.0。
+- [Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)：NVFP4 权重包，由 jesdga 转换。
+- 本仓库脚本与文档：MIT，见 [LICENSE](LICENSE)；第三方声明见 [NOTICE](NOTICE)。
+
+如果这套配置帮你省下了折腾的时间，去给 [Basalt](https://github.com/jesdga95/basalt) 点个 star。

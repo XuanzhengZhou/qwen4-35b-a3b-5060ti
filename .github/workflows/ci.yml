@@ -1,0 +1,66 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -x -S warning install.sh uninstall.sh bin/*.sh
+
+      - name: bash syntax
+        run: |
+          for f in install.sh uninstall.sh bin/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: python syntax
+        run: python3 -m py_compile scripts/bench.py
+
+      - name: config templates
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys
+
+          required = {"lite", "standard", "full"}
+          seen = set()
+          for path in glob.glob("config/*.json"):
+              with open(path, encoding="utf-8") as fh:
+                  cfg = json.load(fh)
+              name = path.rsplit("/", 1)[-1].removesuffix(".json")
+              seen.add(name)
+              assert cfg["version"] == 2, path
+              assert cfg["models"], path
+              model = cfg["models"][0]
+              assert model["kv"] == "int8", path
+              assert isinstance(model["max-context"], int), path
+              assert model["max-context"] <= 1048576, path
+          missing = required - seen
+          if missing:
+              sys.exit(f"missing profile: {sorted(missing)}")
+          print("config templates ok:", sorted(seen))
+          PY
+
+      - name: systemd template
+        run: |
+          test -f systemd/qwen4-5060ti.service.in
+          grep -q '@ROOT@' systemd/qwen4-5060ti.service.in
+          grep -q 'SendSIGKILL=no' systemd/qwen4-5060ti.service.in
+          grep -q 'TimeoutStopSec=300' systemd/qwen4-5060ti.service.in
+
+      - name: no kill -9 in shipped scripts
+        run: |
+          if grep -rnE 'kill[[:space:]]+-9|pkill[[:space:]]+-9' install.sh uninstall.sh bin/ systemd/; then
+            echo "shipped scripts must never send SIGKILL"; exit 1
+          fi

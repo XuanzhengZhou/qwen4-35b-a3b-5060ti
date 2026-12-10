@@ -1,0 +1,14 @@
+# 第三方组件与许可
+
+本仓库**只包含**部署脚本、配置文件与文档。它**不包含**模型权重，也**不包含**
+Basalt 推理引擎的二进制文件；两者都由 `install.sh` 在安装时从官方渠道下载。
+
+| 组件 | 许可 | 来源 |
+|---|---|---|
+| [Basalt](https://github.com/jesdga95/basalt) 推理引擎 | MIT，Copyright (c) 2026 Jesús Gulfo | GitHub Releases |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) 基座模型 | Apache-2.0 | 阿里云 / Hugging Face |
+| [Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) NVFP4 权重包 | 跟随基座模型（Apache-2.0） | Hugging Face / ModelScope |
+
+Basalt 的完整许可与第三方声明随发行包提供：`runtime/LICENSE`、`runtime/THIRD_PARTY_LICENSES`。
+
+本仓库的脚本与文档以 MIT 许可发布，见 [LICENSE](LICENSE)。

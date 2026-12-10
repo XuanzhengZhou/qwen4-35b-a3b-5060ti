@@ -1,0 +1,33 @@
+[Unit]
+Description=Qwen4-35B-A3B (Basalt NVFP4) on RTX 5060 Ti
+Documentation=file://@ROOT@/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+EnvironmentFile=@ROOT@/env.sh
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@ROOT@/.venv/bin/python -m serve.server --engine-bin @ROOT@/runtime/bin/basalt --config @ROOT@/config.json
+
+# 模型常驻：崩溃后自动拉起
+Restart=always
+RestartSec=15
+
+# 优雅停止的关键设置：
+#  - 先 SIGTERM，给足 300 秒释放显存 / 锁页内存
+#  - SendSIGKILL=no：超时也不补 SIGKILL，避免把驱动打进 Reset Required
+KillMode=mixed
+KillSignal=SIGTERM
+SendSIGKILL=no
+TimeoutStopSec=300
+
+# PLE 表（10.7 GiB）要 mlock；禁止换出，否则读盘延迟塌陷
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+MemorySwapMax=0
+UMask=0077
+
+[Install]
+WantedBy=default.target
