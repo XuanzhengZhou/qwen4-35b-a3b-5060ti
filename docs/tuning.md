@@ -201,6 +201,61 @@ CPU 强（16 核以上、内存带宽高）可以试 `0.6–0.7`；CPU 弱就降
 请求的 `max_tokens` 超过剩余上下文时，自动截断而不是返回 400。
 对客户端友好，建议保持开启。
 
+### 思考预算与推理强度
+
+Qwen4 的思考由两层控制：**推理强度**（系统回合里的一句 instruction）和 **token 上限**（到点硬截断）。
+
+| 参数 | 默认 | 作用 |
+|---|---|---|
+| `reasoning-effort` | 不写 = `high`（Qwen4 编码器默认） | 系统回合写入 `Reasoning effort is set to high.`；可选 `low` / `high` / `xhigh`。`medium` 等价 `high`，`max` 等价 `xhigh` |
+| `reasoning-budget-tokens` | `0`（不设上限） | 思考的 token 预算，到点服务器补一句收尾并强制开始回答 |
+| `answer-room` | `auto` | 从请求的 `max_tokens` 里给回答留的余量，同时也是思考的实际上限 |
+| `thinking-loop-tokens` | `256` | 同一 token 连续重复 256 次就结束思考（防死循环），`0` 关闭 |
+
+`answer-room: auto` 不是固定值，而是跟着每个请求的 `max_tokens` 算：
+
+```text
+reserve      = min(max(512, max_tokens / 4), max_tokens / 2)
+thinking_cap = max_tokens - reserve - 16      # 16 是收尾句的 token 数
+```
+
+| 请求 `max_tokens` | 思考上限 | 留给回答 |
+|---:|---:|---:|
+| 8,192 | 6,128 | 2,064 |
+| 32,768 | 24,560 | 8,208 |
+| 128,000 | 95,984 | 32,016 |
+| 不传（约 1M） | ~785,000 | ~262,000 |
+
+每个思考请求会打一行 `[server] thinking budget ... (answer-room auto)`，这就是日志里看到的“默认预算”。
+
+**想让模型想更久，按优先级：**
+
+1. 客户端把 `max_tokens` 调大（≥16K，最好 32K）——上限随它线性上涨；
+2. 把默认强度提到最高：
+
+```json
+"reasoning-effort": "xhigh"
+```
+
+3. 连回答的余量也不留（思考可以吃满整个 `max_tokens`）：
+
+```json
+"answer-room": 0
+```
+
+代价：`max_tokens` 小的客户端（如 8K）更容易出现回答写到一半被截断，极端情况下只思考不回答。
+折中是 `"answer-room": 1024`：思考几乎不受限，但保证至少 1,024 token 给回答。
+
+请求级也能覆盖，不用改配置：`reasoning_effort`（`low`/`high`/`xhigh`/`max`）、
+`reasoning_budget_tokens`、`chat_template_kwargs.reasoning_effort`；
+Anthropic 的 `thinking.budget_tokens` 会换算成强度档位，并同时作为 token 上限。
+
+改完重启生效：
+
+```bash
+systemctl --user restart qwen4-5060ti.service
+```
+
 ### `conversation-cache-dir` / `conversation-cache-disk-mib`
 
 会话 KV 的磁盘缓存。多轮对话、Agent 反复读同一批文件时，命中缓存能省掉重复预填。
@@ -260,6 +315,15 @@ CPU 强（16 核以上、内存带宽高）可以试 `0.6–0.7`；CPU 弱就降
 - **5 路以上**：继续降上下文（8 × 131072 可试），或者换多卡 / vLLM。
 
 并发上来后单路解码会掉（4 路时每路约 67–93 tok/s），这是正常的算力分摊。
+
+### 想让模型多想一会儿
+
+```json
+"reasoning-effort": "xhigh",
+"answer-room": 1024
+```
+
+同时把客户端的 `max_tokens` 调到 32K 以上；8K 的客户端明显不够用（思考就可能吃掉 6K+）。
 
 ### 工具调用 / JSON 输出
 
