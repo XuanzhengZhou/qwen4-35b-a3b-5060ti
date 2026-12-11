@@ -3,16 +3,19 @@ Description=Qwen4-35B-A3B (Basalt NVFP4) on RTX 5060 Ti
 Documentation=file://@ROOT@/README.md
 After=network-online.target
 Wants=network-online.target
+# 启动失败（例如并发/上下文配得太大）时不要无限重启：每次重启都会重读 30 GB 权重。
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple
 WorkingDirectory=@ROOT@
 EnvironmentFile=@ROOT@/env.sh
 Environment=PYTHONUNBUFFERED=1
-ExecStart=@ROOT@/.venv/bin/python -m serve.server --engine-bin @ROOT@/runtime/bin/basalt --config @ROOT@/config.json@API_KEY_ARG@
+ExecStart=@ROOT@/runtime/bin/basalt serve --python @ROOT@/.venv/bin/python --config @ROOT@/config.json@API_KEY_ARG@
 
-# 模型常驻：崩溃后自动拉起
-Restart=always
+# 模型常驻：异常退出后自动拉起（正常停止不拉起）
+Restart=on-failure
 RestartSec=15
 
 # 优雅停止的关键设置：

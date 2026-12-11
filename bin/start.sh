@@ -47,7 +47,9 @@ if ! ulimit -l unlimited 2>/dev/null; then
   detail "想彻底解决：用 ./install.sh --service 由 systemd 设置 LimitMEMLOCK=infinity"
 fi
 
-start_cmd=("$VENV/bin/python" -m serve.server --engine-bin "$RUNTIME/bin/basalt" --config "$CONFIG")
+# 用运行时自带的启动器：它会把 runtime/ 放进 Python 路径并转交参数，
+# 直接 `python -m serve.server` 只在 runtime/ 目录里才找得到模块。
+start_cmd=("$RUNTIME/bin/basalt" serve --python "$VENV/bin/python" --config "$CONFIG")
 if [[ -f "$ROOT/secrets/api-key" ]]; then
   start_cmd+=(--api-key-file "$ROOT/secrets/api-key")
 fi

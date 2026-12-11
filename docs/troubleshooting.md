@@ -124,6 +124,20 @@ rm -f models/Qwen4-35B-A3B-NVFP4.basalt models/Qwen4-35B-A3B-NVFP4.basalt.sha256
 
 改完重启。**不要**通过反复 `kill -9` 来「释放显存」，见第 4 节。
 
+### 启动时报 `slots: slot N ... holds 1048576 tokens (1.97 GiB)`
+
+并发槽位开得太大，引擎在加载阶段就拒绝，不是运行时 OOM。16 GB 卡上每个 1M 槽要 1.97 GiB 显存，
+所以 1M 最多 2 路。用脚本换一档，别手改：
+
+```bash
+./bin/concurrency.sh             # 看实测参考
+./bin/concurrency.sh 2 1048576   # 2 路 × 1M
+./bin/concurrency.sh 4 262144    # 4 路 × 256K
+```
+
+如果 systemd 服务在反复重启，先 `systemctl --user stop qwen4-5060ti`。
+仓库自带的 unit 有 `StartLimitBurst=5`，正常情况下失败 5 次会自己停住。
+
 ### 进程被 OOM Killer 杀掉（`Killed`，日志无报错）
 
 内存不够。`dmesg` 里会有：
@@ -141,7 +155,7 @@ dmesg | tail -30 | grep -i -E 'oom|killed process'
 
 ### 加载很慢
 
-- 机械盘：34 GB 顺序读约 180 MB/s，首次加载 3 分钟以上是正常的；
+- 机械盘：34 GB 顺序读实测约 130 MB/s，首次加载 4–5 分钟是正常的；
 - 首次 `ple-io: direct`：还要读 PLE 行，第一轮预填会慢；
 - 检查磁盘：
 

@@ -127,7 +127,8 @@ python3 -m venv .venv
 ./bin/start.sh --fg     # 前台，Ctrl-C 停止
 ```
 
-首次加载约 24 秒（NVMe），机械盘约两倍。`wait_healthy` 默认最多等 900 秒。
+首次加载看盘：NVMe 约 25–60 秒，机械盘 4–5 分钟（34 GB 顺序读约 130 MB/s）。
+`wait_healthy` 默认最多等 900 秒。
 
 ### 开机自启（推荐）
 

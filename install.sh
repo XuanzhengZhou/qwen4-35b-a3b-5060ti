@@ -371,7 +371,11 @@ install_model() {
   fi
 
   if (( skip_model )); then
-    warn "按要求跳过模型下载（配置会指向 $dest，需要你自行放置权重）"
+    if [[ -f "$dest" ]]; then
+      ok "复用已有模型：$dest（$(human_bytes "$(stat -Lc%s "$dest")")）"
+    else
+      warn "按要求跳过模型下载（配置会指向 $dest，需要你自行放置权重）"
+    fi
     return 0
   fi
 

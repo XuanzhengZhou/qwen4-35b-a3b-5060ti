@@ -25,3 +25,6 @@
 .vscode/
 __pycache__/
 *.pyc
+
+# Basalt 运行时生成的 token 统计
+config.totals.json
