@@ -28,3 +28,6 @@ __pycache__/
 
 # Basalt 运行时生成的 token 统计
 config.totals.json
+
+# 本机多 Key 网关（含域名/密钥路径，不入库）
+/local/
