@@ -160,10 +160,10 @@ if (( cfg_ok )); then
   ple="$(config_get engine.ple-io 2>/dev/null || echo direct)"
   ram_gb="$(( $(mem_total_mib) / 1024 ))"
   if (( ctx >= 1000000 )) && (( ram_gb < 60 )); then
-    warnc "1M 上下文 + PLE in RAM 实测约需 50 GB 内存，本机只有 ${ram_gb} GB"
-    detail "改 config.json 的 max-context 到 262144，或用 config/standard.json"
+    warnc "1M 上下文的内存预算需要核验，本机 ${ram_gb} GB，PLE=$ple"
+    detail "保留每路 1048576，检查 KV 和专家驻留量。若容量不足，可减少并发或增加内存。"
   else
-    pass "内存 ${ram_gb} GB 对当前配置（ctx=$ctx，PLE=$ple）是合适的"
+    pass "检测到内存 ${ram_gb} GB（ctx=$ctx，PLE=$ple）。满载容量以全槽实测为准。"
   fi
 
   if [[ "$ple" == "ram" ]]; then
@@ -203,6 +203,34 @@ fi
 if is_healthy; then
   pass "健康检查通过：$(api_base)/health"
   detail "$(health_body)"
+  if (( cfg_ok )) && [[ "$ctx" == 1048576 ]]; then
+    actual="$(health_field max_context || true)"
+    requested="$(config_get models.0.max-running 2>/dev/null || true)"
+    if [[ ! "$actual" =~ ^[0-9]+$ ]]; then
+      warnc "健康接口暂未返回上下文上限"
+    elif [[ "$actual" != 1048576 ]]; then
+      failc "当前进程上下文为 $actual，配置要求每路 1048576"
+    fi
+    if capacity="$(active_kv_capacity)"; then
+      read -r slots ceiling <<< "$capacity"
+      if [[ "$requested" =~ ^[1-9][0-9]?$ && "$requested" != "$slots" ]]; then
+        failc "当前实例为 $slots 路，配置为 $requested 路。请核对本次加载的配置。"
+      fi
+      if ! configured_pool="$(configured_shared_positions "$slots")"; then
+        failc "当前共享 KV 配置与槽数不兼容"
+      elif (( configured_pool > 0 && configured_pool != ceiling )); then
+        failc "共享 KV 配置总额度为 $configured_pool，本次启动上限为 $ceiling"
+      elif (( configured_pool > 0 )); then
+        pass "共享 KV 总额度 $ceiling，$slots 个槽，单请求上限 1048576。最多 $((ceiling / 1048576)) 条同时满长。"
+      elif (( ceiling < slots * 1048576 )); then
+        failc "KV 总上限只有 $ceiling 个位置，$slots 路各 1M 需要 $((slots * 1048576)) 个位置"
+      else
+        pass "本次启动声明 $slots 路，KV 总上限 $ceiling。满载生成和内存余量需另行实测。"
+      fi
+    else
+      warnc "未取得本次启动的 KV 总上限。请核对引擎日志中的 slots 与 ceiling。"
+    fi
+  fi
 else
   warnc "服务当前没有响应（未启动或正在加载）"
 fi

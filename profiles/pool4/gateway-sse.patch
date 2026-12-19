@@ -1,0 +1,15 @@
+diff --git a/local/auth_proxy.py b/local/auth_proxy.py
+--- a/local/auth_proxy.py
++++ b/local/auth_proxy.py
+@@ -282,7 +282,10 @@
+ 
+         try:
++            # SSE 的心跳和小事件需要立即交付。read(n) 会等到凑满 n 字节或流结束。
++            sse = ctype.partition(";")[0].strip().lower() == "text/event-stream"
++            read_chunk = resp.read1 if sse else resp.read
+             while True:
+-                chunk = resp.read(8192)
++                chunk = read_chunk(8192)
+                 if not chunk:
+                     break
+                 if chunked:

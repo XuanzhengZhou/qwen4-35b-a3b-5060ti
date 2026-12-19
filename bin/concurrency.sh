@@ -12,31 +12,32 @@ usage() {
 用法: ./bin/concurrency.sh [选项] [并发数] [上下文tokens]
 
 不带参数：显示当前设置与实测参考。
-  ./bin/concurrency.sh 2 1048576     # 2 路 × 1M：16 GB 卡在 1M 下的上限
-  ./bin/concurrency.sh 4 262144      # 4 路 × 256K：并发优先
-  ./bin/concurrency.sh 4             # 只改并发数，上下文保持不变
+  ./bin/concurrency.sh 2 1048576 --dry-run
+  ./bin/concurrency.sh 4 --dry-run  # 检查当前配置能否保持每路 1M
 
 选项:
   --running N     同时运行的请求数（1..64，默认 1）
-  --ctx TOKENS    单请求最大上下文（2048..1048576）
+  --ctx TOKENS    单请求最大上下文（已配置 1048576 的服务保持 1M）
   --no-restart    只写配置，不重启服务
   --dry-run       只打印将要做的修改
   -h, --help      显示本帮助
 
-说明: max-running 是 vLLM 的 max_num_seqs；0.7.2 起默认 1。
-      16 GB 卡每增加一个槽都要在显存里放该槽的 KV 窗口与草稿 KV，
-      1M 上下文约 1.97 GiB/槽，所以 1M 最多 2 路；要更多路就降上下文。
-      改完会重新加载权重：SSD 约 1 分钟，机械盘约 4–5 分钟。
+并发数受引擎版本、KV 格式、常驻窗口与主机内存共同影响。
+本命令只调整并发与上下文。切换引擎和验证所有槽的总容量请参照 profiles/pool4/。
 EOF
 }
 
 show_current() {
-  local running ctx
+  local running ctx positions
   running="$(config_get models.0.max-running)"
   ctx="$(config_get models.0.max-context)"
   section "当前并发设置"
   detail "max-running  $running"
   detail "max-context  $ctx"
+  positions="$(configured_shared_positions "$running")" || die "请检查共享池设置"
+  if (( positions > 0 )); then
+    detail "共享 KV       $positions 个位置，可容纳 $((positions / 1048576)) 条同时满长的请求"
+  fi
   detail "服务地址     $(api_base)/v1"
   if is_healthy; then
     ok "服务运行中"
@@ -44,19 +45,21 @@ show_current() {
     warn "服务未运行（配置仍可修改）"
   fi
 
-  section "16 GB 卡实测参考（RTX 5060 Ti，官方 NVFP4 包）"
+  section "16 GB 卡历史数据（RTX 5060 Ti，官方包，Basalt 0.7.2，INT8 KV）"
   printf '  %-12s %-10s %-18s %s\n' "max-context" "max-running" "结果" "说明"
   printf '  %-12s %-10s %-18s %s\n' "1048576" "1" "单请求 150 tok/s" "显存 14.9 GB / 内存 41.7 GB"
   printf '  %-12s %-10s %-18s %s\n' "1048576" "2" "并发 200 tok/s" "显存 14.8 GB / 内存 51 GB"
   printf '  %-12s %-10s %-18s %s\n' "1048576" "4" "启动被拒" "每槽 1.97 GiB，放不下第 3 槽"
-  printf '  %-12s %-10s %-18s %s\n' "262144" "4" "并发 221 tok/s" "显存 14.6 GB / 内存 48 GB"
   echo
   detail "长上下文的预填是串行的：同时来两个 170K 请求，第二个 TTFT 会翻倍。"
-  detail "解码可以并行；并发数越高，单路 tok/s 越低，聚合吞吐只提升约 1.4–1.7 倍。"
+  detail "本机 NVFP4 KV、20480 常驻、FP16 QSA 索引配置已运行 4 路 × 1M。"
+  detail "更高并发需要专用引擎和全槽满长验证。共享 KV 池的总容量可能远低于标称值之和。"
 }
 
 running="$(config_get models.0.max-running)"
 ctx="$(config_get models.0.max-context)"
+current_running="$running"
+current_ctx="$ctx"
 restart=1
 dry_run=0
 have_running=0
@@ -88,20 +91,40 @@ if (( have_running == 0 && have_ctx == 0 )); then
   exit 0
 fi
 
-[[ "$running" =~ ^[0-9]+$ ]] || die "并发数必须是整数：$running"
-[[ "$ctx" =~ ^[0-9]+$ ]] || die "上下文必须是整数：$ctx"
+[[ "$running" =~ ^[0-9]{1,2}$ ]] || die "并发数应为 1 到 64 的整数"
+[[ "$ctx" =~ ^[0-9]{1,7}$ ]] || die "上下文应为 2048 到 1048576 的整数"
+running=$((10#$running))
+ctx=$((10#$ctx))
 (( running >= 1 && running <= 64 )) || die "并发数必须在 1..64：$running"
 (( ctx >= 2048 && ctx <= 1048576 )) || die "上下文必须在 2048..1048576：$ctx"
+if [[ "$current_ctx" == 1048576 && "$ctx" != 1048576 ]]; then
+  die "当前服务要求每路 1048576 个上下文位置。请保持上下文，只调整并发数。"
+fi
 
+positions="$(configured_shared_positions "$running")" || die "请检查共享池设置"
 vram_mib="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 || true)"
-if [[ "$vram_mib" =~ ^[0-9]+$ ]] && (( vram_mib <= 17408 )) && (( ctx >= 1048576 )) && (( running > 2 )); then
-  die "16 GB 卡在 1M 上下文下最多 2 路（实测每槽 1.97 GiB）；$running 路请用 ./bin/concurrency.sh $running 262144"
+if (( positions > 0 )); then
+  detail "配置的共享 KV 总额度为 $positions 个位置。最多 $((positions / 1048576)) 条请求同时满长。"
+  warn "调整槽数会改变显存和锁页内存需求，请用匹配的引擎复测长短混合负载。"
+elif [[ "$vram_mib" =~ ^[0-9]+$ ]] && (( vram_mib <= 17408 && ctx == 1048576 && running > 2 )); then
+  # Preserve the legacy INT8 guard. Only the NVFP4 streaming profile has
+  # evidence for four slots. A larger, prevalidated profile may be reduced.
+  cap=2
+  kv="$(config_get models.0.kv 2>/dev/null || true)"
+  resident="$(config_get models.0.kv-resident 2>/dev/null || true)"
+  exp="$(config_get engine.exp 2>/dev/null || true)"
+  if (( vram_mib >= 15360 )) && [[ "$kv" == nvfp4 && "$resident" == 20480 && ",$exp," == *,qsa_index_fp16=1,* ]]; then
+    cap=4
+    if [[ "$current_ctx" == 1048576 && "$current_running" =~ ^[0-9]{1,2}$ ]] && (( 10#$current_running > cap )); then
+      cap=$((10#$current_running))
+    fi
+  fi
+  if (( running > cap )); then
+    die "当前 16 GB 配置未验证 $running 路 × 1M。请保持 1048576 上下文，先在隔离环境检查引擎和满长容量。"
+  fi
 fi
-if (( running >= 3 && ctx >= 524288 )); then
-  warn "3 路以上 + ≥512K 上下文很可能放不下；若启动失败，参考 ./bin/logs.sh 的 slots 报错"
-fi
-if (( running > 1 && ctx >= 1048576 )); then
-  warn "2 路 × 1M 会占约 51 GB 内存，整机只剩约 3 GB 可用；长请求同时到达时注意内存"
+if (( positions == 0 && running > 1 && ctx == 1048576 )); then
+  warn "请核对启动日志中的总 KV 容量和可用内存，并验证所有槽同时达到 1M。"
 fi
 
 section "应用设置"

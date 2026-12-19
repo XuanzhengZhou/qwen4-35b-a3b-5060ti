@@ -111,6 +111,126 @@ is_healthy() {
   health_body | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
 }
 
+# Zero denotes a fixed-slot configuration. A pool is opt-in and expressed
+# in units of 1024 positions, before the driver's page alignment allowance.
+configured_shared_positions() {
+  python3 - "$CONFIG" "${1:-}" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    cfg = json.load(f)
+model = cfg["models"][0]
+flags = str(cfg.get("engine", {}).get("exp", "")).split(",")
+kv = [s.strip().partition("=") for s in flags]
+values = [v for k, sep, v in kv if k.strip() == "qsa_pool_k"]
+if not values or values == ["0"]:
+    print(0)
+    sys.exit()
+if len(values) != 1 or not re.fullmatch(r"[1-6][0-9]{3}", values[0]):
+    sys.exit("共享池参数 qsa_pool_k 无效或重复")
+pool = int(values[0])
+n = int(sys.argv[2] or model.get("max-running", 1))
+if not (2 <= n <= 32 and 1024 <= pool <= min(6144, n*1024) and
+        model.get("max-context") == 1048576 and model.get("kv") == "nvfp4"):
+    sys.exit("共享池要求 NVFP4、1M 上下文、2 至 32 个槽，且总额度须容得下并符合槽数")
+options = [(k.strip(), v.strip()) for k, sep, v in kv if k.strip().startswith("qsa_")]
+opts = dict(options)
+if len(opts) != len(options):
+    sys.exit("共享池配置中有重复的 QSA 选项")
+if (any(opts.get(k) != "1" for k in ("qsa_host_elastic", "qsa_index_elastic")) or
+    sum(opts.get(k) == "1" for k in ("qsa_index_fp8", "qsa_index_fp16", "qsa_index_q8")) != 1):
+    sys.exit("共享池需要启用主机与索引弹性映射，并选择一种索引格式")
+if opts.get("qsa_index_q8") == "1" and (
+        opts.get("qsa_host_step_k") not in ("4", "8", "16", "32") or
+        any(opts.get(k, "0") != "0" for k in ("qsa_store","qsa_pick","qsa_protect","qsa_budget","qsa_budget_fit"))):
+    sys.exit("分组 Q8 索引要求独立主机扩页，使用原始选择量")
+def flag(key, choices, default=0):
+    value = opts.get(key, str(default))
+    if not re.fullmatch(r"[0-9]{1,5}", value) or int(value) not in choices:
+        sys.exit(f"共享池参数 {key} 超出允许范围")
+    return int(value)
+
+turns = flag("qsa_turns", (0, 4, 8, 16, 32, 64))
+if flag("qsa_history", (0,1,3,7,15)) and (not turns or cfg["engine"].get("prompt-cache",0)<1 or
+        cfg["engine"].get("reproducible") or opts.get("qsa_affinity")!="2" or opts.get("qsa_owner","0")!="0"):
+    sys.exit("按对话特征调度需要前缀排队、提示缓存和有限的等待轮数，不能同时启用会话号优先")
+if flag("qsa_fork", (0,1,2)) and (cfg["engine"].get("prompt-cache",0)<3 or cfg["engine"].get("reproducible")):
+    sys.exit("工具历史分支需要至少三个提示检查点，并关闭可复现模式")
+if flag("qsa_rows", range(4)) and (cfg["engine"].get("reproducible") or
+        not 2<=cfg["engine"].get("spec",0)<=8 or flag("qsa_spare",(0,1)) or flag("qsa_round_limit",range(17))):
+    sys.exit("按请求分配验证行要求投机长度为 2 至 8，并关闭其他验证调度和可复现模式")
+if flag("qsa_owner", (0,1,2,3,5,7)) and (not turns or cfg["engine"].get("prompt-cache", 0)<1 or cfg["engine"].get("reproducible")):
+    sys.exit("主会话排队策略需要限制等待轮数，启用提示缓存并关闭可复现模式")
+if flag("qsa_slice_ms", (0,500,1000,1500,2000,3000,4000)) and (
+        not flag("qsa_yield_k", (0,4,8,15,16,30,60,120,240)) or cfg["engine"].get("prompt-cache", 0)<1 or
+        cfg["engine"].get("reproducible")):
+    sys.exit("时间配额需要启用预填充分块和提示缓存并关闭可复现模式")
+if flag("qsa_branch", range(4)) and (cfg["engine"].get("reproducible") or
+        cfg["engine"].get("prompt-cache", 0) < 1 or opts.get("qsa_host_step_k") not in ("4","8","16","32")):
+    sys.exit("主机 KV 分支需要提示缓存和独立扩页，并关闭可复现模式")
+if flag("qsa_place", (0, 1, 2)) and cfg["engine"].get("reproducible"):
+    sys.exit("按前缀选择闲置分配要求关闭可复现模式")
+if flag("qsa_retain", (0, 1, 2)) and (cfg["engine"].get("prompt-cache") == 0 or cfg["engine"].get("reproducible")):
+    sys.exit("检查点保留策略要求开启提示缓存并关闭可复现模式")
+if flag("qsa_affinity", range(4)) >= 2 and not turns:
+    sys.exit("按前缀安排队列需要设置 qsa_turns 等待上限")
+rows = flag("qsa_resident_rows", (0, *range(2, 9)))
+reuse = flag("qsa_reuse_rows", (0, *range(2, 9)))
+policy = flag("qsa_budget", range(4))
+fit = flag("qsa_budget_fit", range(5))
+mask = flag("qsa_protect", range(1023))
+step = flag("qsa_host_step_k", (0, 4, 8, 16, 32))
+if flag("qsa_reuse_audit", (0, 1)) and not reuse:
+    sys.exit("临时页计数需要启用 qsa_reuse_rows")
+spec = cfg["engine"].get("spec", 0)
+resident = model.get("kv-resident", 0)
+if not isinstance(spec, int) or not isinstance(resident, int):
+    sys.exit("投机窗口和常驻 KV 位置数应为整数")
+if ((rows and (reuse or policy or not rows <= spec <= 8)) or
+        (reuse and not 2 <= spec <= 8) or
+        ((rows or reuse) and resident != (rows or reuse) * 2048 + 512)):
+    sys.exit("验证行数与常驻 KV 窗口或投机设置不匹配")
+if ((policy or mask) and opts.get("qsa_index_fp8") != "1") or (mask and not step):
+    sys.exit("预算补偿和分层保护需要 E4M3 索引，分层保护还需独立扩页")
+if ((fit and (not policy or spec > 8 or (not reuse and (fit >= 3 or resident != 20480)))) or
+        (reuse and policy and (not fit or (reuse < 5 and fit < 3))) or
+        (policy and not reuse and not fit and resident < 40960)):
+    sys.exit("选择预算与常驻 KV 窗口不匹配，少于五行时补偿需要 qsa_budget_fit=3 或 4")
+limit = flag("qsa_round_limit", (0, *range(8, 17)))
+hold = flag("qsa_round_hold", (1, 2, 4, 8), 1)
+spare = flag("qsa_spare", (0, 1))
+if (limit >= n or (spare and (n <= 16 or limit)) or (hold != 1 and not limit) or
+        ((limit or spare) and spec <= 1)):
+    sys.exit("当前槽数与所选验证调度方式不兼容")
+print(pool * 1024)
+PY
+}
+
+# Health advertises a per-request limit. Inspect the running systemd instance's
+# startup record for the independent aggregate ceiling, including elastic pools.
+active_kv_capacity() {
+  local instance header fixed shared slots total
+  instance="$(systemctl --user show "$UNIT_NAME" --property=InvocationID --value 2>/dev/null)" || return 1
+  [[ "$instance" =~ ^[[:xdigit:]]{32}$ ]] || return 1
+  header="$(journalctl --user "_SYSTEMD_INVOCATION_ID=$instance" --no-pager --output=cat \
+    --grep='^\[server\]\s+kv\s+.*slots=' -n 1 2>/dev/null)" || return 1
+  [[ "$instance" == "$(systemctl --user show "$UNIT_NAME" --property=InvocationID --value 2>/dev/null)" ]] || return 1
+  fixed='(^|[[:space:]])slots=([1-9][0-9]?)x([1-9][0-9]{0,6})([[:space:]]|$)'
+  shared='(^|[[:space:]])slots=([1-9][0-9]?)[[:space:]]+ceiling=([1-9][0-9]{0,8})([[:space:]]|$)'
+  if [[ "$header" =~ $fixed ]]; then
+    slots=${BASH_REMATCH[2]}
+    total=$((slots * BASH_REMATCH[3]))
+  elif [[ "$header" =~ $shared ]]; then
+    slots=${BASH_REMATCH[2]}
+    total=${BASH_REMATCH[3]}
+  else
+    return 1
+  fi
+  printf '%s %s\n' "$slots" "$total"
+}
+
 health_field() {
   health_body | python3 -c '
 import json, sys
