@@ -1,21 +1,21 @@
 # RTX 5060 Ti 16 GB · 16 槽共享 4M
 
-本机于 2026-12-19 启用。4,194,304 个 KV 位置按需分给 16 个槽。每个请求最多占 1,048,576 个位置，输入加生成可用 1,048,568。四条满长请求就会用完整个池。保留了原四槽服务供回退。
+本机于 2026-12-19 升级到定制版 Basalt 0.9.0。4,194,304 个 KV 位置按需分给 16 个槽。每个请求最多占 1,048,576 个位置，输入加生成可用 1,048,568。四条满长请求就会用完整个池。保留了原 0.8.0 共享池运行时供回退。
 
 [完整配置](config.json)使用 NVFP4 KV、每槽常驻 4,608、FP16 索引、24 个工作线程和 11 GiB 主机专家预算。推理使用 high，未另设思考上限，关闭会话落盘。实验机约 62.5 GiB 主存，模型存放在 NVMe 上。线上使用本地 Qwen4-35B-A3B NVFP4 变体，模板采用仓库的通用文件名。换权重后需要重新验证。
 
 ## 复现构建
 
-在仓库根目录的 Bash 中执行。需要 CUDA 13.3、GCC 13、CMake 3.30+、Ninja、patch 和 uv。补丁基于 [Basalt 97a24c2](https://github.com/jesdga95/basalt/commit/97a24c2f36f95b61df45b1dc19a88a13a11740b0)，含引擎及相应 Python 服务端修改，[上游许可](BASALT-LICENSE.txt)随附。发行版安装脚本保持原有行为，不能直接给旧二进制传入这份配置。
+在仓库根目录的 Bash 中执行。需要 CUDA 13.3、GCC 13、CMake 3.30+、Ninja、patch 和 uv。补丁基于 [Basalt v0.9.0](https://github.com/jesdga95/basalt/releases/tag/v0.9.0)，含引擎及相应 Python 服务端修改，[上游许可](BASALT-LICENSE.txt)随附。官方 0.9.0 发行包未包含此补丁，复现需要按下方步骤编译。
 
 ```bash
 set -euo pipefail
-rev=97a24c2f36f95b61df45b1dc19a88a13a11740b0
+rev=0.9.0
 dir="$PWD/results/pool4"
 mkdir -p results
 mkdir "$dir"
-curl -fL --limit-rate 1M --retry 2 "https://codeload.github.com/jesdga95/basalt/tar.gz/$rev" -o "$dir/src.tar.gz"
-echo "ed136aa123e0f14301404fcd54fd7b7e9818e66d55f4b4b2818d434624dd4919  $dir/src.tar.gz" | sha256sum -c -
+curl -fL --limit-rate 1M --retry 2 "https://codeload.github.com/jesdga95/basalt/tar.gz/refs/tags/v$rev" -o "$dir/src.tar.gz"
+echo "f4e063a2297a0a53051f456966b6353409496c1eb0dc5b8528dbcbb797a4757a  $dir/src.tar.gz" | sha256sum -c -
 tar -xzf "$dir/src.tar.gz" -C "$dir"
 src="$dir/basalt-$rev"
 patch --batch --fuzz=0 -d "$src" -p1 < profiles/pool4/basalt.patch
@@ -47,9 +47,29 @@ PYTHONPATH="$src" "$src/.venv/bin/python" -m serve.config_check "$dir/config.jso
 "$src/bin/basalt" serve --python "$src/.venv/bin/python" --config "$dir/config.json" --api-key-file "$dir/api-key"
 ```
 
-检查启动记录中的 `elastic slots=16 ceiling=4194304` 和健康接口的 `max_context=1048576`。本机 8091 后端和 8092 网关已重启，短请求及健康检查通过。[SSE 补丁](gateway-sse.patch)仅供同结构的自有 Python 网关参考，直连不需要它。网关和密钥均未发布。
+检查启动记录中的 `elastic slots=16 ceiling=4194304` 和健康接口的 `max_context=1048576`。本机已通过 8091 后端和 8092 网关的四路短请求和 16 路混合请求测试，覆盖普通回答和 SSE。混合测试中两条输入约 12K，16 条均返回各自指定的数字。[SSE 补丁](gateway-sse.patch)仅供同结构的自有 Python 网关参考，直连不需要它。网关和密钥均未发布。
+
+## 0.9.0 验证与上游协作
+
+本机通过了以下 CPU 和 GPU 检查。执行 GPU 测试前先释放显存。在构建所用终端运行以下命令。
+
+```bash
+cmake --build "$dir/build" -j 8 --target program_header_tests window_tuning_test qsa_index_storage_test \
+  qsa_elastic_test kv_arena_test elastic_array_test qsa_dec_fused_parity qsa_seg_parity
+ctest --test-dir "$dir/build" --output-on-failure -R '^(program_header_tests|window_tuning_test|qsa_index_storage_test|qsa_elastic_test|kv_arena_test|elastic_array_test|qsa_dec_fused_parity|qsa_seg_parity)$'
+"$dir/build/qsa_elastic_test" host
+g++ -std=c++20 -O2 -I"$src/include" profiles/pool4/lease_test.cpp -o "$dir/lease_test"
+"$dir/lease_test"
+```
+
+上游 [PR #2173](https://github.com/jesdga95/basalt/pull/2173) 已提出让多个槽共享按需映射的主机 K/V 内存。
+本补丁还对生成额度分段分配。每次批准前，调度器按剩余需求从小到大模拟释放，检查是否存在让全部已接纳请求依次完成的顺序。
+[额度测试](lease_test.cpp)将判断结果与穷举对照，覆盖 10 万组随机状态。这只验证单一容量约束，不保证实际执行无阻塞。
+如向上游贡献，建议先与 #2173 协调接口，再单独验证分段分配对等待和抢占的影响。
 
 ## 选型和风险
+
+以下数据来自升级前的定制版 0.8.0。0.9.0 的长上下文对比和长时间稳定性测试尚未完成。
 
 两条近 1M 请求与 14 条日常请求混跑，含首次读取、重复和改题。[耗时与回答](roster.csv)及[共享池统计](shared.csv)均来自同一套实验。
 

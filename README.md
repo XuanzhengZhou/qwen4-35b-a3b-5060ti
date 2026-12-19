@@ -2,7 +2,7 @@
 
 **[复现 4M 部署](profiles/pool4/README.md) · [完整配置](profiles/pool4/config.json) · [Basalt 引擎补丁](profiles/pool4/basalt.patch) · [实测数据](profiles/pool4/roster.csv)**
 
-2026-12-19 起，本机在单张 RTX 5060 Ti 上使用定制版 Basalt 0.8.0，提供 OpenAI 和 Anthropic 兼容 API。
+2026-12-19 起，本机在单张 RTX 5060 Ti 上使用定制版 **Basalt 0.9.0**，提供 OpenAI 和 Anthropic 兼容 API。
 **单请求上限 1M，16 个槽合计共享 4M**。短请求按需占用空间，四条满长请求就会用完整个池。
 
 [![CI](https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti/actions/workflows/ci.yml/badge.svg)](https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti/actions/workflows/ci.yml)
@@ -16,7 +16,7 @@ cd qwen4-35b-a3b-5060ti
 ```
 
 - **复现当前线上配置**。准备 NVFP4 权重，按[构建和启动指南](profiles/pool4/README.md)给指定的 Basalt 源码打补丁、编译并检查配置。实验机使用约 64 GB 内存、NVMe 和 CUDA 13.3。本机权重是 NVFP4 变体，换权重后请重新验证。
-- **快速体验发行版**。运行 `./install.sh && ./bin/start.sh`。脚本默认安装 Basalt 0.7.2，`full`、`standard`、`lite` 三档均不含共享池补丁。不要直接把 4M 配置交给发行版运行。
+- **快速体验发行版**。运行 `./install.sh && ./bin/start.sh`。脚本默认安装 Basalt 0.9.0，`full`、`standard`、`lite` 三档均不含共享池补丁。不要直接把 4M 配置交给发行版运行。
 
 ## 当前线上参数
 
@@ -38,6 +38,8 @@ curl --noproxy '*' -fsS http://127.0.0.1:18091/health
 
 ## 为什么选 4M
 
+下表记录升级前定制版 0.8.0 的选型实验。0.9.0 已验证容量、GPU 映射和 16 路混合请求（最长约 12K），尚未重跑长上下文基准。
+
 两条接近 1M 的长请求和 14 条日常请求混跑，共五轮，覆盖首次读取、重复提问和改题。
 下表汇总[分轮耗时和回答](profiles/pool4/roster.csv)及[共享池统计](profiles/pool4/shared.csv)。
 
@@ -51,13 +53,13 @@ curl --noproxy '*' -fsS http://127.0.0.1:18091/health
 
 - **长请求边界**。另测四条接近 1M 的请求时，热轮可同时推进，检索答对 18/20。两次请求在思考阶段耗尽剩余生成空间。接近上限时请为思考和最终回答预留空间。
 - **稳定性**。3M 实验中出现过两次 NVIDIA Xid 8，已有采样未显示故障前大量读盘，根因仍未确认。4M 尚未完成长期稳定性验证，详见[故障记录](profiles/pool4/README.md#选型和风险)。
-- **升级与回退**。当前补丁基于 [Basalt 97a24c2](https://github.com/jesdga95/basalt/commit/97a24c2f36f95b61df45b1dc19a88a13a11740b0)，无法直接套用到 0.9.0。升级前保留配套的引擎、Python 服务端和配置，回退时一并恢复。
+- **升级与回退**。补丁已迁移到 [Basalt v0.9.0](https://github.com/jesdga95/basalt/releases/tag/v0.9.0)。升级前保留配套的引擎、Python 服务端和配置，回退时一并恢复。
 
 ---
 
-## Basalt 0.7.2 发行版快速安装
+## Basalt 0.9.0 发行版快速安装
 
-以下脚本、硬件要求与三档模板适用于发行版。首次安装约需下载 34.4 GB 权重和 83 MB 运行时，支持断点续传。
+以下脚本、硬件要求与三档模板适用于发行版。首次安装约需下载 34.4 GB 权重和 102 MB 运行时，支持断点续传。
 
 <details>
 <summary>展开历史基准和固定槽并发测试（0.7.x）</summary>
@@ -182,7 +184,7 @@ Basalt 的原生 NVFP4 包 + 自适应专家换入是「装完就能用」的那
 
 做四件事：
 
-1. 下载 Basalt v0.7.2 到 `runtime/`，校验 SHA-256；
+1. 下载 Basalt v0.9.0 到 `runtime/`，校验 SHA-256；
 2. 建 `.venv` 并装依赖；系统没有 CUDA 13 库时自动 `pip install nvidia-cublas`（不需要 root）；
 3. 从 Hugging Face 下载 `Qwen4-35B-A3B-NVFP4.basalt`（34.4 GB，可断点续传）；
 4. 按内存大小生成 `config.json`（见下方档位表）和 `env.sh`。
@@ -203,10 +205,10 @@ Basalt 的原生 NVFP4 包 + 自适应专家换入是「装完就能用」的那
 ./install.sh --model-path /data/models/Qwen4-35B-A3B-NVFP4.basalt
 ```
 
-**离线安装**：把 GitHub Release 的 `basalt-v0.7.2-linux-x64.tar.gz` 和模型文件带进来，
+**离线安装**：把 GitHub Release 的 `basalt-v0.9.0-linux-x64.tar.gz` 和模型文件带进来，
 
 ```bash
-./install.sh --runtime-archive ./basalt-v0.7.2-linux-x64.tar.gz \
+./install.sh --runtime-archive ./basalt-v0.9.0-linux-x64.tar.gz \
              --model-path ./Qwen4-35B-A3B-NVFP4.basalt
 ```
 
@@ -395,11 +397,11 @@ print(resp.choices[0].message.content)
 ## 发行版版本切换与回滚
 
 ```bash
-# 安装脚本默认的 0.7.2 运行时（模型不动）
-./install.sh --basalt-version 0.7.2 --skip-model
+# 安装脚本默认的 0.9.0 运行时（模型不动）
+./install.sh --basalt-version 0.9.0 --skip-model
 
 # 回滚到旧版本
-./install.sh --basalt-version 0.7.1 --skip-model
+./install.sh --basalt-version 0.7.2 --skip-model
 
 ./bin/stop.sh && ./bin/start.sh
 ```

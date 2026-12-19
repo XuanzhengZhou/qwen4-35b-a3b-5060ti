@@ -56,9 +56,9 @@ cd qwen4-35b-a3b-5060ti
 它会做这些事：
 
 1. **预检**：glibc、`GLIBCXX_3.4.32`、驱动、compute capability、显存、Python、内存、磁盘；
-2. **运行时**：从 GitHub Release 下载 `basalt-v0.7.2-linux-x64.tar.gz`（83 MB），
+2. **运行时**：从 GitHub Release 下载 `basalt-v0.9.0-linux-x64.tar.gz`（102 MB），
    校验 SHA-256 后解压到 `runtime/`；
-3. **Python 环境**：`python3 -m venv .venv`，装 `runtime/requirements.txt`
+3. **Python 环境**：`python3 -m venv .venv`，安装 `runtime/pyproject.toml` 中的项目依赖
    和 `huggingface_hub[cli]`；
 4. **CUDA 库**：系统有 `libcublas.so.13` 就用系统的；没有就 `pip install nvidia-cublas`，
    路径写进 `env.sh`；
@@ -92,25 +92,29 @@ pip 镜像：
 GitHub Release 下载慢时，可以手动下载压缩包再用 `--runtime-archive`：
 
 ```bash
-./install.sh --runtime-archive ~/Downloads/basalt-v0.7.2-linux-x64.tar.gz
+./install.sh --runtime-archive ~/Downloads/basalt-v0.9.0-linux-x64.tar.gz
 ```
 
 ### 2.3 离线 / 内网
 
 准备三样东西：
 
-1. `basalt-v0.7.2-linux-x64.tar.gz`（GitHub Release，83 MB）；
+1. `basalt-v0.9.0-linux-x64.tar.gz`（GitHub Release，102 MB）；
 2. `Qwen4-35B-A3B-NVFP4.basalt`（34.4 GB）；
 3. 能联网的机器先跑一次 `pip download`，或者把整个 `.venv/` 打包带过去。
 
 ```bash
-# 联网机器
+# 联网机器，先解压 0.9.0 运行时
+mkdir -p runtime
+tar -xzf basalt-v0.9.0-linux-x64.tar.gz -C runtime --strip-components=1
 python3 -m venv .venv
+.venv/bin/python -c 'import tomllib; print(*tomllib.load(open("runtime/pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > runtime/requirements.txt
 .venv/bin/pip download -r runtime/requirements.txt -d wheels/
 .venv/bin/pip download 'huggingface_hub[cli]' -d wheels/
 
 # 离线机器
-./install.sh --runtime-archive ./basalt-v0.7.2-linux-x64.tar.gz \
+export PIP_NO_INDEX=1 PIP_FIND_LINKS="$PWD/wheels"
+./install.sh --runtime-archive ./basalt-v0.9.0-linux-x64.tar.gz \
              --model-path ./Qwen4-35B-A3B-NVFP4.basalt \
              --source none
 ```
@@ -164,11 +168,12 @@ journalctl --user -u qwen4-5060ti.service -f
 # 1) 运行时
 mkdir -p runtime
 curl -fL -o /tmp/basalt.tar.gz \
-  https://github.com/jesdga95/basalt/releases/download/v0.7.2/basalt-v0.7.2-linux-x64.tar.gz
+  https://github.com/jesdga95/basalt/releases/download/v0.9.0/basalt-v0.9.0-linux-x64.tar.gz
 tar -xzf /tmp/basalt.tar.gz -C runtime --strip-components=1
 
 # 2) Python
 python3 -m venv .venv
+.venv/bin/python -c 'import tomllib; print(*tomllib.load(open("runtime/pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > runtime/requirements.txt
 .venv/bin/pip install -r runtime/requirements.txt 'huggingface_hub[cli]'
 
 # 3) 模型
@@ -190,10 +195,10 @@ cp config/full.json config.json
 
 ```bash
 # 升级运行时，模型不动
-./install.sh --basalt-version 0.7.2 --skip-model
+./install.sh --basalt-version 0.9.0 --skip-model
 
 # 回滚
-./install.sh --basalt-version 0.7.1 --skip-model
+./install.sh --basalt-version 0.7.2 --skip-model
 ./bin/stop.sh && ./bin/start.sh
 
 # 卸载运行时/venv/日志，保留 34 GB 模型
@@ -203,8 +208,8 @@ cp config/full.json config.json
 ./uninstall.sh --purge
 ```
 
-`--basalt-version` 指定非默认版本时不会校验 SHA-256（上游没有发布校验值），
-生产环境建议固定使用默认的 0.7.2。
+`--basalt-version` 指定非默认版本时不会校验 SHA-256，
+生产环境建议固定使用默认的 0.9.0。
 
 ## 6. 安全默认值
 

@@ -9,9 +9,9 @@ export BASALT_ROOT="$ROOT"
 # shellcheck source=bin/common.sh
 source "$ROOT/bin/common.sh"
 
-PINNED_VERSION="0.7.2"
+PINNED_VERSION="0.9.0"
 BASALT_VERSION="$PINNED_VERSION"
-BASALT_SHA256="2fea0afddfc95f6860628905c8001d6bb1e65e4514ff6e923c8cc241346aa04d"
+BASALT_SHA256="7fc79fd3fd88f37cc8d3327cb806718020ac53d316eb7b52901302c729c4e37c"
 MODEL_REPO="jesdga/Qwen4-35B-A3B-Basalt"
 MODEL_FILE="Qwen4-35B-A3B-NVFP4.basalt"
 MODEL_SIZE="34384266513"
@@ -42,7 +42,7 @@ usage() {
 
 安装流程：
   1. 检查显卡、驱动、glibc、Python、内存与磁盘
-  2. 下载 Basalt v0.7.2 运行时（约 83 MB）
+  2. 下载 Basalt v0.9.0 运行时（约 102 MB）
   3. 创建 Python venv 并安装依赖；缺 CUDA 13 库时自动装进 venv（免 root）
   4. 下载 Qwen4-35B-A3B NVFP4 权重（约 34.4 GB，断点续传）
   5. 按内存档位生成 config.json 与 env.sh
@@ -54,7 +54,7 @@ usage() {
   --hf-mirror URL      使用 Hugging Face 镜像，例如 https://hf-mirror.com
   --model-path PATH    复用已有的 .basalt 权重（软链，不再下载）
   --runtime-archive F  使用本地的 Basalt linux-x64 压缩包
-  --basalt-version V   指定 Basalt 版本（默认 0.7.2；非默认版本不校验 SHA-256）
+  --basalt-version V   指定 Basalt 版本（默认 0.9.0；非默认版本不校验 SHA-256）
   --alias NAME         API 里的模型名（默认 qwen4-35b-a3b）
   --host HOST          监听地址（默认 127.0.0.1；局域网用 0.0.0.0 并设 --api-key）
   --port PORT          监听端口（默认 8091）
@@ -306,7 +306,7 @@ install_runtime() {
 install_deps() {
   section "安装 Python 依赖"
   if (( skip_deps )); then warn "按要求跳过依赖安装"; return 0; fi
-  [[ -x "$RUNTIME/bin/basalt" ]] || die "运行时尚未安装，无法读取 requirements.txt"
+  [[ -x "$RUNTIME/bin/basalt" ]] || die "运行时尚未安装，无法读取依赖清单"
 
   if [[ ! -x "$VENV/bin/python" ]]; then
     info "创建 venv：$VENV"
@@ -317,7 +317,19 @@ install_deps() {
 
   "$VENV/bin/python" -m pip install "${pip_args[@]}" --upgrade pip >/dev/null
   info "安装 Basalt 服务端依赖"
-  "$VENV/bin/python" -m pip install "${pip_args[@]}" -r "$RUNTIME/requirements.txt"
+  if [[ -f "$RUNTIME/pyproject.toml" ]]; then
+    local deps
+    deps="$("$VENV/bin/python" - "$RUNTIME/pyproject.toml" <<'PYDEPS'
+import sys, tomllib
+with open(sys.argv[1], "rb") as stream:
+    print(*tomllib.load(stream)["project"]["dependencies"], sep="\n")
+PYDEPS
+)" || die "无法读取 Basalt 依赖"
+    [[ -n "$deps" ]] || die "Basalt 依赖清单为空"
+    "$VENV/bin/python" -m pip install "${pip_args[@]}" -r /dev/stdin <<< "$deps"
+  else
+    "$VENV/bin/python" -m pip install "${pip_args[@]}" -r "$RUNTIME/requirements.txt"
+  fi
 
   case "$source_name" in
     hf) info "安装 Hugging Face 下载器"; "$VENV/bin/python" -m pip install "${pip_args[@]}" 'huggingface_hub>=0.34,<2' ;;
