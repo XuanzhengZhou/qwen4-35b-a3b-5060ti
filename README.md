@@ -1,28 +1,66 @@
-# Qwen4-35B-A3B on RTX 5060 Ti 16GB
+# Qwen4-35B-A3B · RTX 5060 Ti 16 GB · 16 槽共享 4M
 
-> 在**单张 16 GB 的 RTX 5060 Ti** 上跑 Qwen4-35B-A3B：1M 上下文、NVFP4 权重、DFlash 2 投机解码，
-> 对外提供 OpenAI / Anthropic 兼容 API。三条命令开箱即用。
+**[复现 4M 部署](profiles/pool4/README.md) · [完整配置](profiles/pool4/config.json) · [Basalt 引擎补丁](profiles/pool4/basalt.patch) · [实测数据](profiles/pool4/roster.csv)**
+
+2026-12-19 起，本机在单张 RTX 5060 Ti 上使用定制版 Basalt 0.8.0，提供 OpenAI 和 Anthropic 兼容 API。
+**单请求上限 1M，16 个槽合计共享 4M**。短请求按需占用空间，四条满长请求就会用完整个池。
 
 [![CI](https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti/actions/workflows/ci.yml/badge.svg)](https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
+## 选择部署方式
+
 ```bash
 git clone https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti.git
 cd qwen4-35b-a3b-5060ti
-./install.sh && ./bin/start.sh
 ```
 
-首次会下载约 **34.4 GB** 权重（断点续传）和 **83 MB** 运行时。加载时间看盘：
-NVMe 约 30–60 秒，机械盘 4–5 分钟（34 GB 顺序读，实测约 130 MB/s）。
-装完打开 `http://127.0.0.1:8091/` 就有 Web UI。
+- **复现当前线上配置**。准备 NVFP4 权重，按[构建和启动指南](profiles/pool4/README.md)给指定的 Basalt 源码打补丁、编译并检查配置。实验机使用约 64 GB 内存、NVMe 和 CUDA 13.3。本机权重是 NVFP4 变体，换权重后请重新验证。
+- **快速体验发行版**。运行 `./install.sh && ./bin/start.sh`。脚本默认安装 Basalt 0.7.2，`full`、`standard`、`lite` 三档均不含共享池补丁。不要直接把 4M 配置交给发行版运行。
+
+## 当前线上参数
+
+| 项目 | 设置 |
+|---|---|
+| 共享容量 | `qsa_pool_k=4096`，共 4,194,304 个 KV 位置，最多同时运行 16 个请求 |
+| 单请求 | 上限 1,048,576 个位置，输入与生成合计可用 1,048,568 |
+| KV 与索引 | NVFP4 KV，每槽常驻 4,608 个位置，QSA 索引使用 FP16 |
+| 预填与专家 | 预填批量 15,360，24 个工作线程，主机专家常驻预算 11 GiB |
+| 生成与缓存 | `spec=8`，推理强度 `high`，未另设思考上限，关闭会话缓存落盘 |
+
+**确认共享池生效**时，检查启动日志中是否出现 `elastic slots=16 ceiling=4194304`。
+健康接口的 `max_context` 只表示单请求上限。独立复现使用端口 18091，本机线上后端使用 8091。
+同一张卡上启动复现实例前，请先确认显卡空闲。
+
+```bash
+curl --noproxy '*' -fsS http://127.0.0.1:18091/health
+```
+
+## 为什么选 4M
+
+两条接近 1M 的长请求和 14 条日常请求混跑，共五轮，覆盖首次读取、重复提问和改题。
+下表汇总[分轮耗时和回答](profiles/pool4/roster.csv)及[共享池统计](profiles/pool4/shared.csv)。
+
+| 共享池 | 总耗时 | 答对 | 容量等待 | 重试 |
+|---|---:|---:|---:|---:|
+| 2M | 385.288 秒 | 80/80 | 5 | 42 |
+| 3M | 350.066 秒 | 80/80 | 0 | 0 |
+| **4M（当前默认）** | **350.077 秒** | **80/80** | **0** | **0** |
+
+3M 和 4M 在这组负载下只差 0.011 秒。选择 4M 是为了给更多长请求留出空间。5M 触发持续读盘保护，未完成测试。
+
+- **长请求边界**。另测四条接近 1M 的请求时，热轮可同时推进，检索答对 18/20。两次请求在思考阶段耗尽剩余生成空间。接近上限时请为思考和最终回答预留空间。
+- **稳定性**。3M 实验中出现过两次 NVIDIA Xid 8，已有采样未显示故障前大量读盘，根因仍未确认。4M 尚未完成长期稳定性验证，详见[故障记录](profiles/pool4/README.md#选型和风险)。
+- **升级与回退**。当前补丁基于 [Basalt 97a24c2](https://github.com/jesdga95/basalt/commit/97a24c2f36f95b61df45b1dc19a88a13a11740b0)，无法直接套用到 0.9.0。升级前保留配套的引擎、Python 服务端和配置，回退时一并恢复。
 
 ---
 
-## 当前本机配置
+## Basalt 0.7.2 发行版快速安装
 
-**[16 槽共享 4M，单请求 1M](profiles/pool4/README.md)** · [配置文件](profiles/pool4/config.json) · [Basalt 补丁](profiles/pool4/basalt.patch)
+以下脚本、硬件要求与三档模板适用于发行版。首次安装约需下载 34.4 GB 权重和 83 MB 运行时，支持断点续传。
 
-2026-12-19 在 RTX 5060 Ti 上启用。两条接近 1M 的长请求加 14 条日常请求，4M 池实测 80/80 正确，零容量等待。3M 在同负载下耗时相当。上方快速安装继续使用发布版，复现共享池请按链接构建配套引擎。下方为历史发布版数据。
+<details>
+<summary>展开历史基准和固定槽并发测试（0.7.x）</summary>
 
 ## 实测数据
 
@@ -102,6 +140,8 @@ Basalt 的原生 NVFP4 包 + 自适应专家换入是「装完就能用」的那
 
 ---
 
+</details>
+
 ## 硬件与系统要求
 
 | 项目 | 最低 | 推荐 |
@@ -124,7 +164,7 @@ Basalt 的原生 NVFP4 包 + 自适应专家换入是「装完就能用」的那
 
 ---
 
-## 三步开跑
+## 发行版三步安装
 
 ### 1. 体检（可选，但建议）
 
@@ -244,7 +284,7 @@ print(resp.choices[0].message.content)
 
 ---
 
-## 三档配置
+## 发行版三档配置
 
 `install.sh` 会按物理内存自动选档；也可以 `--profile lite|standard|full` 手动指定。
 
@@ -309,6 +349,7 @@ print(resp.choices[0].message.content)
 ├── install.sh              # 一键安装 / 体检 / 选档
 ├── uninstall.sh
 ├── bin/                    # start、stop、status、logs、doctor、bench、concurrency
+├── profiles/pool4/         # 4M 共享池构建指南、补丁、配置和实测 CSV
 ├── config/                 # full / standard / lite 三档模板
 ├── systemd/                # systemd 用户服务模板
 ├── scripts/bench.py        # 冒烟 + 基准（纯标准库）
@@ -351,10 +392,10 @@ print(resp.choices[0].message.content)
 
 ---
 
-## 升级与回滚
+## 发行版版本切换与回滚
 
 ```bash
-# 升级 Basalt 运行时（模型不动）
+# 安装脚本默认的 0.7.2 运行时（模型不动）
 ./install.sh --basalt-version 0.7.2 --skip-model
 
 # 回滚到旧版本
@@ -370,7 +411,7 @@ print(resp.choices[0].message.content)
 
 ## 许可与致谢
 
-本仓库只包含部署脚本、配置和文档，**不包含模型权重，也不包含 Basalt 二进制**。
+本仓库提供部署脚本、配置、源码补丁和实验记录，**不包含模型权重，也不包含 Basalt 二进制**。
 
 - [Basalt](https://github.com/jesdga95/basalt)：MIT，Copyright (c) 2026 Jesús Gulfo。没有它就没有 16 GB 单卡跑 35B 这件事。
 - [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)：Apache-2.0。
