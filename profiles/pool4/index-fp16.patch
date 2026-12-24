@@ -1,0 +1,17 @@
+--- a/src/models/qwen4exp/kernels/qsa_dec_fused_body.inc
++++ b/src/models/qwen4exp/kernels/qsa_dec_fused_body.inc
+@@ -217,12 +217,12 @@
+             const float a = values[pair], z = values[pair + ROT / 2];
+             y = d < ROT / 2 ? a * c - z * sn : a * sn + z * c;
+         }
+-        pooled[std::size_t(b) * ps + d] = y;
++        qsa_store_pooled<ID>(pooled + std::size_t(b) * ps, ps, d, y);
+         if (pos == 0) {
+             dead[d] = y;
+             dd = y;
+         } else {
+-            pooled[std::size_t(b + 1) * ps + d] = dd;
++            qsa_store_pooled<ID>(pooled + std::size_t(b + 1) * ps, ps, d, dd);
+         }
+         if (d == 0 && pos != 0) *block_pos = rope_pos;
+     }

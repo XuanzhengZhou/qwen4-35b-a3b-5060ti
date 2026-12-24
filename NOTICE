@@ -1,7 +1,6 @@
 # 第三方组件与许可
 
-本仓库**只包含**部署脚本、配置文件与文档。它**不包含**模型权重，也**不包含**
-Basalt 推理引擎的二进制文件；两者都由 `install.sh` 在安装时从官方渠道下载。
+本仓库提供部署脚本、配置、源码补丁、基准测试和文档。模型权重及引擎二进制需另行获取或构建。
 
 | 组件 | 许可 | 来源 |
 |---|---|---|
@@ -9,6 +8,8 @@ Basalt 推理引擎的二进制文件；两者都由 `install.sh` 在安装时�
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) 基座模型 | Apache-2.0 | 阿里云 / Hugging Face |
 | [Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) NVFP4 权重包 | 跟随基座模型（Apache-2.0） | Hugging Face / ModelScope |
 
-Basalt 的完整许可与第三方声明随发行包提供：`runtime/LICENSE`、`runtime/THIRD_PARTY_LICENSES`。
+[共享池和宽投机补丁](profiles/pool4/)基于 Basalt v0.9.0。序列预测、相应测试和 GDN 提交路径参考或改编自 [huimengya/basalt-5060ti-turbo](https://github.com/huimengya/basalt-5060ti-turbo/tree/7d280fc28708bc6101f6ea5456f31590f9c8d1bc)。两个上游版本所附的 MIT 许可文本一致，完整副本见 [BASALT-LICENSE.txt](profiles/pool4/BASALT-LICENSE.txt)。
+
+官方发行包内的许可与第三方声明见 `runtime/LICENSE` 和 `runtime/THIRD_PARTY_LICENSES`。
 
 本仓库的脚本与文档以 MIT 许可发布，见 [LICENSE](LICENSE)。

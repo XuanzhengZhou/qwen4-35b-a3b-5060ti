@@ -1,0 +1,1539 @@
+--- a/include/basalt/kernels/gdn_commit.cuh
++++ b/include/basalt/kernels/gdn_commit.cuh
+@@ -77,7 +77,7 @@
+ };
+ 
+ template <int MAXT>
+-__device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p) {
++__device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p, bool load = true) {
+     const int l = i / per_layer, j = i - l * per_layer;
+     const int head = j >> 2, cblk = j & 3;
+     const float* hbuf = a.h + (size_t) l * a.h_stride;
+@@ -96,6 +96,7 @@
+         p.g[t] = gate[(size_t) t * a.h_v + head];
+         p.b[t] = beta[(size_t) t * a.h_v + head];
+     }
++    if (!load) return;
+     const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
+     const size_t row_stride = (size_t) a.h_v * S;
+ #pragma unroll
+@@ -104,7 +105,7 @@
+ 
+ // The step-commit math (gdn_step_commit_block) on registers loaded earlier, every token's inputs up front.
+ template <int MAXT>
+-__device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p) {
++__device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p, bool store = true) {
+     __shared__ float sk[MAXT][S];
+     __shared__ float red[2][RG][32];
+     const int l = i / per_layer, j = i - l * per_layer;
+@@ -134,6 +135,7 @@
+ #pragma unroll
+         for (int r = 0; r < RPG; ++r) p.s[r] = fmaf(gt, p.s[r], sk[t][rg * RPG + r] * delta);
+     }
++    if (!store) return;
+     float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+     const size_t row_stride = (size_t) a.h_v * S;
+ #pragma unroll
+--- a/include/basalt/kernels/gdn_window.hpp
++++ b/include/basalt/kernels/gdn_window.hpp
+@@ -80,6 +80,8 @@
+ /// The recurrence of tokens [0, n_tok) from the untouched state; one cluster of four blocks per value head (of the
+ /// head map's value heads when a.nk > 0).
+ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
++/// Verify two adjacent linear tiles, staging the intermediate recurrence and convolution state privately.
++void dec_gdn_linear(const DecRecArgs& a, int n, float* midpoint, void* stream);
+ 
+ /// A window of several sequences ("segments"): each segment is n consecutive rows with its own GDN state.  The table
+ /// has one entry per window row (a segment's rows all carry the segment's fields), uploaded to the device per window.
+@@ -145,6 +147,10 @@
+     // conv history after its rows in place (mid_chain's one-row window), its items then passing; null: none did
+     const int32_t* in_place = nullptr;
+ };
++/// One accepted linear prefix of 1..256 rows across all layers. The count comes
++/// from the host. The state stays in registers across successive tiles.
++void gdn_commit_linear(const GdnCommitLayers& a, int rows, void* stream);
++
+ /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
+ void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);
+ 
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -312,6 +312,7 @@
+     virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
+     /// The rows a decode window may hold; 1 when the session drafts nothing.
+     virtual int max_window() const { return 1; }
++    virtual int copy_width() const { return 0; }
+     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
+     /// defaults to max_window().
+     virtual int max_verify_window() const { return max_window(); }
+--- a/include/basalt/models/qwen4exp/decode/verify.hpp
++++ b/include/basalt/models/qwen4exp/decode/verify.hpp
+@@ -736,12 +736,12 @@
+     cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
+     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
+     bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
+-    cudaGraphExec_t exec_[9] = {};
+-    cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
++    cudaGraphExec_t exec_[129] = {};
++    cudaGraphExec_t exec_nr_[129] = {};   // the doorbell variant of a stage that is all-resident otherwise
+     cudaGraphExec_t commit_exec_[2] = {};   // the commit by its form: every GDN layer, or the first with the later ones lazy (lazy_on)
+     struct SoloGraphs {
+-        cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit[2] = {};
+-        bool stale[9] = {}, stale_nr[9] = {}, stale_commit[2] = {};   // still pointed at an earlier session
++        cudaGraphExec_t exec[129] = {}, exec_nr[129] = {}, commit[2] = {};
++        bool stale[129] = {}, stale_nr[129] = {}, stale_commit[2] = {};   // still pointed at an earlier session
+         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
+     };
+     uint64_t bind_tick_ = 0;
+@@ -750,7 +750,7 @@
+     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
+     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
+     SessionState* home_ss_ = nullptr;
+-    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_[2] = {};
++    bool stale_[129] = {}, stale_nr_[129] = {}, stale_commit_[2] = {};
+     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
+     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
+ 
+--- a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
++++ b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+@@ -20,6 +20,7 @@
+ 
+ namespace basalt::kernels {
+ 
++constexpr int kDmLinearCap = 2048;  // solo A3B, 256 rows of eight experts
+ constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
+ constexpr int kDmMixMaxT = 12;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
+ constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
+@@ -27,19 +28,19 @@
+ /// One ring (layer) as the route kernel publishes it to mapped memory.
+ struct DmRing {
+     int32_t n_tok = 0, layer = 0, n_vram = 0, n_peer = 0, n_cpu = 0, pad[3] = {};
+-    int32_t ids[kDmCap] = {};
+-    int32_t kind[kDmCap] = {};       ///< 0: CUDA0's VRAM tier, 2: the peer card, 3 + q: further peer q, -1: the CPU
++    int32_t ids[kDmLinearCap] = {};
++    int32_t kind[kDmLinearCap] = {};       ///< 0: CUDA0's VRAM tier, 2: the peer card, 3 + q: further peer q, -1: the CPU
+                                      ///< pool; a further peer's own ring holds its entries as 2 and every other GPU's as 0
+ };
+ 
+ /// CUDA0's grouped plan (native_expert_grouped's lists) and every entry's tier, on the device.
+ struct DmPlan {
+     int32_t counts[4];               ///< [0] VRAM groups, [1] VRAM entries, [2] every peer's entries, [3] CPU entries
+-    int32_t start[kDmCap + 1];
+-    int32_t dst[kDmCap];
+-    int32_t tok[kDmCap];
+-    int32_t kind[kDmCap];            ///< 0 CUDA0's VRAM tier, 2 + the peers, -1 the CPU pool
+-    unsigned long long ptr[kDmCap];
++    int32_t start[kDmLinearCap + 1];
++    int32_t dst[kDmLinearCap];
++    int32_t tok[kDmLinearCap];
++    int32_t kind[kDmLinearCap];            ///< 0 CUDA0's VRAM tier, 2 + the peers, -1 the CPU pool
++    unsigned long long ptr[kDmLinearCap];
+ };
+ 
+ struct DmRouteArgs {
+--- /dev/null
++++ b/include/basalt/spec/series_draft.hpp
+@@ -0,0 +1,212 @@
++// A proposal only. The target verifier must check every row, including literal separators.
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <span>
++
++namespace basalt::spec {
++
++class SeriesDraft {
++    static constexpr int kPeriod = 256;
++    static constexpr int kMaxDigits = 9;
++    static constexpr int kEvidence = 36;
++    static constexpr int kLimit = 999999999;
++    struct Field {
++        int32_t value;
++        unsigned char digits;  // zero for a literal token
++        bool number() const { return digits != 0; }
++    };
++
++    static int length(int64_t value) {
++        int n = 1;
++        while (value >= 10) { value /= 10; ++n; }
++        return n;
++    }
++    static bool same_form(Field a, Field b, Field c) {
++        if (a.number() != b.number() || b.number() != c.number()) return false;
++        if (!a.number()) return a.value == b.value && b.value == c.value;
++        if (a.digits == b.digits && b.digits == c.digits) return true;
++        return length(a.value) == a.digits && length(b.value) == b.digits && length(c.value) == c.digits;
++    }
++
++    static int64_t curvature(Field a, Field b, Field c) {
++        return (int64_t) c.value - 2LL * b.value + a.value;
++    }
++
++    // A changing increment needs five complete observations of each field, including
++    // the same delimiters and padding. Compare adjacent second differences in reverse.
++    static bool quadratic(std::span<const Field> fields, int period) {
++        const int span = std::max(kEvidence, 5 * period);
++        if ((size_t) span > fields.size()) return false;
++        bool curved = false;
++        for (int i = 0; i < span - 3 * period; ++i) {
++            const Field a = fields[i + 3 * period], b = fields[i + 2 * period];
++            const Field c = fields[i + period], d = fields[i];
++            if (!same_form(a, b, c) || !same_form(b, c, d)) return false;
++            if (!d.number()) continue;
++            const int64_t change = curvature(b, c, d);
++            if (curvature(a, b, c) != change) return false;
++            curved |= change != 0;
++        }
++        return curved;
++    }
++
++    // Each literal column can have its own cycle (day of week, shift, status). Looking for
++    // one shared period would need the least common multiple of the column periods. Require
++    // two repeats and a wrap for each varying label, and a separate changing numeric column.
++    static bool columns(std::span<const Field> f, int p, std::array<unsigned char, kPeriod>& cycles) {
++        if (p > 48 || (int) f.size() < 5 * p) return false;
++        bool step = false, rotation = false;
++        for (int j = 0; j < p; ++j) {
++            const auto at = [&](int i) { return f[j + i * p]; };
++            if (at(0).number()) {
++                for (int i = 0; i < 3; ++i)
++                    if (!same_form(at(i), at(i + 1), at(i + 2)) || curvature(at(i), at(i + 1), at(i + 2)) != 0)
++                        return false;
++                step |= at(0).value != at(1).value;
++                continue;
++            }
++            int period = 0;
++            for (int k = 1; k <= 8 && (2 * k + 1) * p <= (int) f.size(); ++k) {
++                bool same = true;
++                for (int i = 0; i < std::max(k + 1, 5 - k); ++i) {
++                    if (at(i).number() || at(i + k).number() || at(i).value != at(i + k).value) { same = false; break; }
++                }
++                if (same) { period = k; break; }
++            }
++            if (period == 0) return false;
++            cycles[j] = (unsigned char) period;
++            rotation |= period > 1;
++        }
++        return step && rotation;
++    }
++
++public:
++    // Enable only for a vocabulary that actually spells 0..9 as a consecutive run of ids.
++    template<class Bytes>
++    static int32_t decimal_zero(size_t count, Bytes bytes) {
++        const size_t limit = std::min(count, (size_t) std::numeric_limits<int32_t>::max());
++        for (size_t i = 0; i + 10 <= limit; ++i) {
++            int d = 0;
++            for (; d < 10; ++d) {
++                const auto& text = bytes((int32_t) i + d);
++                if (text.size() != 1 || text[0] != '0' + d) break;
++            }
++            if (d == 10) return (int32_t) i;
++        }
++        return -1;
++    }
++
++    // Supported sizes are the complete tiles, never a partial tile between two graph widths.
++    static int tile(int64_t room, int maximum) {
++        if (maximum < 16 || maximum > 256 || maximum % 4) return 0;
++        if (room >= maximum) return maximum;
++        for (int width : {128, 64, 32, 16})
++            if (maximum >= width && room >= width) return width;
++        return 0;
++    }
++
++    // A caller may consult this object once per window. feedback() is for verified proposals only.
++    void feedback(int kept_drafts, int offered) {
++        if (offered > 0 && kept_drafts < offered) backoff_ = 4;
++    }
++
++    // prefix holds already committed reply tokens, anchor is the last emitted token.
++    // The tokenizer supplies the first id of a contiguous run for digits 0..9.
++    // Failed proposals may leave scratch dirty. No input after the anchor is consulted.
++    bool propose(std::span<const int32_t> prefix, int32_t anchor, int32_t zero, std::span<int32_t> scratch) {
++        if (backoff_ > 0) { --backoff_; return false; }
++        if (prefix.size() < kEvidence - 1 || scratch.empty() || scratch.size() > 255 ||
++            zero < 0 || zero > std::numeric_limits<int32_t>::max() - 9) return false;
++        auto at = [&](size_t i) { return i < prefix.size() ? prefix[i] : anchor; };
++        auto decimal = [&](int32_t x) { return x >= zero && x <= zero + 9; };
++        size_t n = prefix.size() + 1;
++        const size_t end = n;
++        while (n && decimal(at(n - 1))) {
++            if (end - n == kMaxDigits) return false;
++            --n;
++        }
++        const size_t partial = end - n;
++        // Recent fields in reverse order. No generation-length-dependent allocations.
++        std::array<Field, 3 * kPeriod> history;
++        int used = 0, numbers = 0;
++        while (n && used < (int) history.size()) {
++            const int32_t x = at(n - 1);
++            if (!decimal(x)) {
++                history[used++] = {x, 0};
++                --n;
++                continue;
++            }
++            int v = 0, mul = 1, count = 0;
++            while (n && decimal(at(n - 1)) && count < kMaxDigits) {
++                v += (at(--n) - zero) * mul;
++                mul *= 10;
++                ++count;
++            }
++            if (n && decimal(at(n - 1))) break;
++            history[used++] = {v, (unsigned char) count};
++            ++numbers;
++        }
++        if (used < kEvidence || numbers < 3) return false;
++        std::array<unsigned char, kPeriod> cycles;
++        for (int p = 2; p <= used / 3; ++p) {
++            const int span = std::max(kEvidence, 3 * p);
++            bool varying = false, valid = true, curve = false;
++            for (int i = 0; i < span - 2 * p; ++i) {
++                const Field c = history[i], b = history[p + i], a = history[2 * p + i];
++                if (!same_form(a, b, c)) { valid = false; break; }
++                if (c.number() && curvature(a, b, c) != 0) {
++                    curve = quadratic(std::span(history).first((size_t) used), p);
++                    valid = varying = curve;
++                    break;
++                }
++                varying |= c.number() && c.value != b.value;
++            }
++            const bool rotating = !valid && columns(std::span(history).first((size_t) used), p, cycles);
++            if (rotating) { valid = varying = true; curve = false; }
++            if (!valid || !varying) continue;
++            size_t w = 0, skipped = 0;
++            auto put = [&](int32_t id) {
++                if (skipped < partial) {
++                    if (id != at(end - partial + skipped)) valid = false;
++                    ++skipped;
++                } else if (w < scratch.size()) scratch[w++] = id;
++            };
++            for (int step = 0; valid && w < scratch.size(); ++step) {
++                const int idx = p - 1 - step % p;
++                const Field c = history[idx], b = history[idx + p];
++                if (!c.number()) {
++                    const int back = rotating ? cycles[idx] - 1 - (step / p) % cycles[idx] : 0;
++                    put(history[idx + back * p].value);
++                    continue;
++                }
++                const int64_t ahead = 1 + step / p;
++                int64_t next = c.value + ((int64_t) c.value - b.value) * ahead;
++                if (curve)
++                    next += curvature(history[idx + 2 * p], b, c) * (ahead * (ahead + 1) / 2);
++                if (next < 0 || next > kLimit) { valid = false; break; }
++                const bool padded = c.digits > length(c.value) || b.digits > length(b.value);
++                int width = length(next);
++                // The first decrease in width is ambiguous: 1000 may be followed by 999 or 0999.
++                if (!padded && width < c.digits) { valid = false; break; }
++                if (padded) width = std::max(width, (int) c.digits);
++                int divisor = 1;
++                for (int d = 1; d < width; ++d) divisor *= 10;
++                while (divisor > 0) {
++                    put(zero + (int32_t) (next / divisor % 10));
++                    divisor /= 10;
++                }
++            }
++            if (valid && w == scratch.size()) return true;
++        }
++        return false;
++    }
++
++private:
++    int backoff_ = 0;
++};
++
++}  // namespace basalt::spec
+--- a/src/kernels/cuda/gdn_commit.cu
++++ b/src/kernels/cuda/gdn_commit.cu
+@@ -28,7 +28,42 @@
+     commit_layers_body<MAXT>(a, n, conv_blocks);
+ }
+ 
++// The convolution history needs only the last three rows. Each other CTA owns one
++// state item through the whole prefix. Reuse the exact short-window reduction order.
++template<int Tile>
++__global__ void __launch_bounds__(32 * RG) gdn_commit_linear_kernel(GdnCommitLayers a, int n, int per_layer) {
++    const int i = (int) blockIdx.x, l = i / per_layer;
++    const int c = i % per_layer - 4 * a.h_v;
++    if (c >= 0) {
++        gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
++                          a.qkv + (size_t) l * a.h_stride, a.C, n, c * 32 * RG + threadIdx.y * 32 + threadIdx.x);
++        return;
++    }
++    CommitPre<Tile> item;
++    for (int row = 0; row < n; row += Tile) {
++        const int count = min(n - row, Tile);
++        GdnCommitLayers tile = a;
++        tile.h += row * a.C;
++        tile.gate += row * a.h_v;
++        tile.beta += row * a.h_v;
++        commit_pre_load(tile, per_layer, count, i, item, row == 0);
++        commit_pre_run(tile, per_layer, count, i, item, row + count == n);
++    }
++}
++
+ }  // namespace
++
++void gdn_commit_linear(const GdnCommitLayers& a, int rows, void* stream) {
++    if (rows <= 0 || a.n_layers <= 0) return;
++    if (rows > 256 || a.conv_only || a.in_place != nullptr) {
++        basalt::log::error("basalt", "gdn_commit_linear: unsupported window");
++        std::exit(1);
++    }
++    const int per_layer = a.h_v * (S / 32) + (a.C + 32 * RG - 1) / (32 * RG);
++    const dim3 grid((unsigned) (per_layer * a.n_layers)), block(32, RG);
++    gdn_commit_linear_kernel<8><<<grid, block, 0, (cudaStream_t) stream>>>(a, rows, per_layer);
++    check("gdn_commit_linear");
++}
+ 
+ void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks, int max_n) {
+     if (a.n_layers <= 0) return;
+--- a/src/kernels/cuda/gdn_window.cu
++++ b/src/kernels/cuda/gdn_window.cu
+@@ -107,6 +107,17 @@
+     float wsum[M][4];       // every rank's sum of squares per token, pushed by the ranks
+     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
+ };
++
++// The output scratch starts after the cluster gate exchange, when the weights are dead.
++template<>
++struct RecSmem<8, 32, false> : RecSmemCore<32> {
++    union {
++        uint4 wab[2][32 * 8];
++        float oc[32][32];
++    };
++    float wsum[32][4];
++};
++static_assert(sizeof(RecSmem<8, 32>) <= 48 * 1024);
+ 
+ template<int NJ, int M>
+ struct RecSmem<NJ, M, true> : RecSmemCore<M> {
+@@ -497,12 +508,21 @@
+     cg::cluster_group cl = cg::this_cluster();
+     rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+ }
+-template<int NJ>
++template<int NJ, bool Forward = false>
+ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
+     extern __shared__ __align__(16) unsigned char dyn_smem[];
+     auto& sm = *reinterpret_cast<RecSmem<NJ, 32>*>(dyn_smem);
+     cg::cluster_group cl = cg::this_cluster();
+-    rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
++    if constexpr (NJ == 8) {
++        // A linear copy has no parent links, peer output, or in-place commit.
++        DecRecArgs rows = a;
++        rows.tree_parent = nullptr;
++        rows.qkv_out = nullptr;
++        if constexpr (!Forward) rows.state_out = nullptr;
++        rec_block<32, NJ, false>(rows, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
++    } else {
++        rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
++    }
+ }
+ #endif  // !DM_REC_NO_CLUSTERS
+ 
+@@ -857,7 +877,8 @@
+ template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+ 
+ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
+-    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
++    const bool wide_dense = (a.n_embd == 5120 && n_tok <= 32) ||
++                            (a.n_embd == 2048 && n_tok <= 32 && !a.tree_parent && !a.qkv_out && !a.state_out && !a.nk);
+     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
+         mapped_heads(a) < 1) {
+         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
+@@ -865,7 +886,15 @@
+     }
+     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
+     const cudaStream_t s = (cudaStream_t) stream;
+-    if (n_tok > 16 && a.n_embd == 5120) {
++    if (n_tok > 16 && a.n_embd == 2048) {
++        constexpr size_t smem = sizeof(RecSmem<8, 32>);
++        const cudaError_t attr = cudaFuncSetAttribute(rec_tree32_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
++        if (attr != cudaSuccess) {
++            basalt::log::error("basalt", "dec_gdn_rec: shared memory: %s", cudaGetErrorString(attr));
++            std::exit(1);
++        }
++        launch_pdl(rec_tree32_kernel<8>, grid, block, smem, s, a, n_tok);
++    } else if (n_tok > 16 && a.n_embd == 5120) {
+         constexpr size_t smem = sizeof(RecSmem<20, 32>);
+         static bool attr_set = false;
+         if (!attr_set) {
+@@ -878,6 +907,53 @@
+     }
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
++}
++
++// A single causal window, processed in groups of at most 32. Partial state is private
++// to this verification. Only the accepted prefix is replayed into the session.
++void dec_gdn_linear(const DecRecArgs& source, int n, float* midpoint, void* stream) {
++    if (n <= 32 || n > 256 || !midpoint || source.n_embd != 2048 || source.tree_parent || source.nk ||
++        source.qkv_out || source.state_out || source.o || !source.yq || source.h_k <= 0 ||
++        source.h_v % source.h_k || mapped_heads(source) < 1) {
++        basalt::log::error("basalt", "dec_gdn_linear: invalid arguments");
++        std::exit(1);
++    }
++    constexpr int rows = 32;
++    constexpr size_t smem = sizeof(RecSmem<8, rows>);
++    const auto s = static_cast<cudaStream_t>(stream);
++    const dim3 grid((unsigned) (mapped_heads(source) * 4)), block(S);
++    const auto status = cudaFuncSetAttribute(rec_tree32_kernel<8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                             (int) smem);
++    if (status != cudaSuccess) {
++        basalt::log::error("basalt", "dec_gdn_linear: %s", cudaGetErrorString(status));
++        std::exit(1);
++    }
++    const size_t stride = (size_t) S * source.h_v * S + 3 * source.C;
++    DecRecArgs a = source;
++    a.early_trigger = false;
++    // The recurrence reads state before the dependency wait. Only the first launch may overlap.
++    a.state_out = midpoint;
++    launch_pdl(rec_tree32_kernel<8, true>, grid, block, smem, s, a, rows);
++    PdlScope dependency(false);
++    for (int off = rows; off < n; off += rows) {
++        a.state = a.state_out;
++        a.qkv += rows * a.C;
++        a.x += rows * a.n_embd;
++        a.h += rows * a.C;
++        a.z += rows * a.h_v * S;
++        a.gate += rows * a.h_v;
++        a.beta += rows * a.h_v;
++        if (a.y) a.y += rows * a.h_v * S;
++        if (a.y16) a.y16 += rows * a.h_v * S;
++        a.yq = static_cast<unsigned char*>(a.yq) + rows * a.h_v * (S / 32) * sizeof(Q81);
++        if (n - off <= rows) {
++            a.state_out = nullptr;
++            dec_gdn_rec(a, n - off, stream);
++            return;
++        }
++        a.state_out = midpoint + ((off / rows) & 1) * stride;
++        launch_pdl(rec_tree32_kernel<8, true>, grid, block, smem, s, a, rows);
++    }
+ }
+ 
+ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
+--- a/src/models/qwen4exp/decode/verify/batch_execution.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_execution.cpp
+@@ -182,7 +182,7 @@
+     gs_split_ = false;
+     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
+     const int R = last_t_;   // the window's rows
+-    const bool dm = tail_on() && batch_dm_ && R <= dm_rows_;
++    const bool dm = tail_on() && batch_dm_ && R <= 32 && R <= dm_rows_;
+     if (dm && !dm_begin(err, nullptr)) return false;
+     order_after_commit();
+     set_head_keep(0);   // the slots sample with their own parameters: every row exact
+--- a/src/models/qwen4exp/decode/verify/batch_sessions.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+@@ -230,7 +230,7 @@
+     std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
+     std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
+     std::copy(std::begin(nx.commit), std::end(nx.commit), std::begin(commit_exec_));
+-    for (int t = 0; t < 9; ++t) {
++    for (int t = 0; t < 129; ++t) {
+         stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
+         stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
+     }
+--- a/src/models/qwen4exp/decode/verify/commit.cpp
++++ b/src/models/qwen4exp/decode/verify/commit.cpp
+@@ -207,6 +207,8 @@
+     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+     for (int64_t i = 0; i < nG; ++i)
+         h_commit_[2 + max_t_ + i] = in_place_run_ >= 0 && (size_t) i < in_place_[in_place_run_].size() ? in_place_[in_place_run_][(size_t) i] : 0;
++    // The solo linear commit already replayed these layers. The segmented graph caps replay at eight.
++    if (n_keep > basalt::kernels::kVerifySegMaxT) std::fill_n(h_commit_ + 2 + max_t_, nG, 1);
+     if (++commit_epoch_ == 0) ++commit_epoch_;
+     h_commit_[2 + max_t_ + nG] = (int32_t) commit_epoch_;
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+@@ -273,6 +275,14 @@
+         if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
+         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
+         decode_events().record(DecodeEvents::kCommitPre, cm_);
++        if (n_keep > basalt::kernels::kVerifySegMaxT) {
++            auto ga = commit_gdn_layer(0);
++            ga.n_layers = (int) g_->n_gdn_layers();
++            ga.in_place = nullptr;
++            ga.n_keep = m_commit_;
++            if (n_keep > 16) basalt::kernels::gdn_commit_linear(ga, n_keep, cm_);
++            else basalt::kernels::gdn_commit_layers(ga, cm_, kCommitBlocks, n_keep);
++        }
+         const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cm_);
+         decode_events().record(DecodeEvents::kCommitPost, cm_);
+         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+--- a/src/models/qwen4exp/decode/verify/cpu_warm.cpp
++++ b/src/models/qwen4exp/decode/verify/cpu_warm.cpp
+@@ -65,7 +65,7 @@
+     const int NB = c.n_embd / 32, pt = c.n_tok;
+     const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
+     const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
+-    float out[basalt::kernels::kVerifyDmMaxRows];
++    float out[256];
+     for (int e = e0; e < e1; ++e) {
+         if (stop.load(std::memory_order_relaxed)) return;
+         for (int t0 = 0; t0 < pt; t0 += basalt::kernels::cpu::MAXT)   // (the dot takes MAXT tokens)
+--- a/src/models/qwen4exp/decode/verify/execution.cpp
++++ b/src/models/qwen4exp/decode/verify/execution.cpp
+@@ -108,9 +108,10 @@
+     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
+     const OnDevice on_device(device_);
+     last_batch_ = false;
+-    if (T < 1 || T > solo_max_t()) { err = "verify: window size out of range"; return false; }
++    if (T < 1 || (T > solo_max_t() && !((T >= 16 && T <= 256 && T % 4 == 0 && T <= dm_rows_) && max_t_ >= T && exp_flag("wide_copy") >= T))) { err = "verify: window size out of range"; return false; }
+     static const int resident_rows=qsa_verify_limit();
+-    if (resident_rows>0 && T>resident_rows) { err="verify: window exceeds resident KV limit"; return false; }
++    const bool copy_fits = T >= 16 && cap_ == 2051 && qsa_reuse_rows() == 2 && qsa_budget_policy() == 0;
++    if (resident_rows>0 && T>resident_rows && !copy_fits) { err="verify: window exceeds resident KV limit"; return false; }
+     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
+     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+     const ModelGeometry& g = *g_;
+@@ -143,7 +144,7 @@
+     }
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+     gm.mark(12);
+-    const bool tail = tail_on();   // the graph launched below runs the device-planned tail
++    const bool tail = tail_on() && T <= dm_rows_;   // the graph launched below runs the device-planned tail
+     gs_split_ = tail && gs_mixl_ != nullptr;
+     if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
+     if (tail) {   // this window's residency, then the peer window ahead of CUDA0's
+@@ -319,7 +320,7 @@
+         set_plan_slot();
+         const int n = T;
+         progress_at("verify window: the CPU experts of layer", l);
+-        if (tail_on()) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
++        if (tail_on() && T <= dm_rows_) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
+             const basalt::kernels::DmRing& R = dm_->h_ring[k];
+             sink_.ext_kind = R.kind;
+             if (pool != nullptr)
+@@ -357,7 +358,7 @@
+             ms_host += ms_since(tp);
+         }
+         *flag = want;
+-        if (tail_on() && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
++        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+             CpuWarm& w = *dm_->warm;
+             warm_pool_->idle_stop();
+             w.layer = (int) (l + 1);
+@@ -374,7 +375,7 @@
+         ms_pool += ms_since(b);
+         ++fl_.k;
+     }
+-    if (tail_on() && dm_->warm != nullptr) warm_pool_->idle_stop();
++    if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) warm_pool_->idle_stop();
+     return 1;
+ }
+ 
+@@ -429,7 +430,7 @@
+     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
+     const cudaError_t se = cudaStreamSynchronize(cs_);
+     gm.mark(-1);
+-    const bool dm_ok = dm_end(err);
++    const bool dm_ok = T > dm_rows_ || dm_end(err);
+     if (!window_intact(err) || !dm_ok) return false;
+     if (!head_err.empty()) { err = head_err; return false; }
+     if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {
+@@ -454,7 +455,7 @@
+                               (long long) pos0, h_pprev_[0], h_pprev_[1], h_tok_[0], bad, nf, first, dv[first], h_ple_[first]);
+     }
+     constexpr int64_t wstat_every = 200;   // windows per report
+-    if (tail_on() && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every)) {
++    if (tail_on() && T <= dm_rows_ && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every)) {
+         // --wait-stats: the last wstat_every windows' counters
+         std::vector<unsigned long long> w((size_t) kDmStatWords);
+         basalt::core::device_copy(w.data(), dm_->wstat, w.size() * 8, cudaMemcpyDeviceToHost);
+--- a/src/models/qwen4exp/decode/verify/expert_resources.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+@@ -99,7 +99,10 @@
+     }
+     DecMoe* d = new DecMoe;
+     dm_ = d;
+-    dm_rows_ = std::min(max_t_, rows);
++    const int wide = (int) exp_flag("wide_copy");
++    const bool linear = wide > 32 && wide <= 256 && wide % 4 == 0 && !split && !peers && ss_->k == 8 &&
++                        g.n_embd == 2048 && g.n_expert == 256 && max_t_ >= wide;
++    dm_rows_ = linear ? wide : std::min(max_t_, rows);
+     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
+     d->rings = le_ - lb_;
+     d->x_stride = (size_t) (T * N);
+@@ -261,7 +264,7 @@
+         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
+         w->bytes = lay.fmt[0].bytes;
+         w->down_off = lay.fmt[0].down_off;
+-        w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
++        w->logits.assign((size_t) std::max(dm_rows_, kVerifyDmMaxRows) * g.n_expert, 0.0f);
+         d->warm = w;
+     }
+     std::string served;
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -257,7 +257,10 @@
+     qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
+     kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
+     idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
+-    scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
++    // Wide solo rows borrow this storage after top-k. Include both miss arrays.
++    const uint64_t pitch = exp_flag("wide_copy") > 16 && T > 16
++        ? std::max<uint64_t>(max_blocks_, 514 * 2 * 1152 / 4 + 2 * 1026) : max_blocks_;
++    scores_ = b.take<float>(T * pitch); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
+     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
+     tail_snap_ = b.take<float>(nQ * TS);
+--- a/src/models/qwen4exp/decode/verify/record.hpp
++++ b/src/models/qwen4exp/decode/verify/record.hpp
+@@ -52,7 +52,7 @@
+     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
+     const int64_t TS = (s.idx_block - 1) * ID;
+     const bool ple_on = ss.ple.ready() && v_.ple_stage();
+-    const bool dm = v_.tail_on() && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
++    const bool dm = v_.tail_on() && T <= v_.dm_rows_ && (!v_.batch_rec_ || (v_.batch_dm_ && T <= 32));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
+     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
+     // L2 at its end
+     // (the fused read is built for Flash-Next's widths only)
+--- a/src/models/qwen4exp/decode/verify/record_gdn.cpp
++++ b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+@@ -87,10 +87,15 @@
+     // put in the window
+     const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
+                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
+-    const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT))
++    const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kDecMaxT || (N == 2048 && pair_ok && (n > 16 && n <= 256 && n % 4 == 0))))
+                          ? dec_gdnf_mode() : 0;
++    if (!v_.batch_rec_ && n > 16 && (!gdnf || !pair_ok || !v_.scores_ || 2 * gdn_floats > (uint64_t) n * v_.max_blocks_)) {
++        err = "wide GDN requires A3B paired projections and midpoint storage";
++        return false;
++    }
+     auto rec = [&](const DecRecArgs& ra) {
+         if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kVerifySegMaxT), cs);
++        else if (n > 32) dec_gdn_linear(ra, n, v_.scores_, cs);  // QSA scores are dead between attention layers
+         else dec_gdn_rec(ra, n, cs);
+     };
+     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
+--- a/src/models/qwen4exp/decode/verify/record_moe.cpp
++++ b/src/models/qwen4exp/decode/verify/record_moe.cpp
+@@ -107,7 +107,7 @@
+                 ga.landed_stop = v_.dm_->m_w + 60;
+             }
+             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
+-        } else if (v_.dm_->vram >= 0 && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
++        } else if (cap <= kDmCap && v_.dm_->vram >= 0 && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
+             v_.landed_glue_ = false;
+             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
+                          (int) cap);
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -82,8 +82,8 @@
+     static const int reuse_rows=qsa_reuse_rows();
+     if (reuse_rows>0) {
+         if (st.kv_mode!=1 || !st.kv_fp4 || !st.kv_q4 || st.kv_hybrid || st.kv_k8v5 ||
+-            !v_.scores_ || v_.max_blocks_*4<KvReuse::per_query || n>32 ||
+-            (v_.batch_rec_ && !v_.batch_stream_) || (!v_.batch_rec_ && n>8) ||
++            !v_.scores_ || v_.max_blocks_*4<KvReuse::per_query || (v_.batch_rec_ ? n>32 : n>256) ||
++            (v_.batch_rec_ && !v_.batch_stream_) || (!v_.batch_rec_ && n>8 && !(v_.cap_==2051 && ((n==16 && st.n_slots>=16*(514-KvReuse::extra)) || (n>16 && n%4==0)))) ||
+             s.n_head!=16 || s.n_head_kv!=2 || s.head_dim!=256 || s.page_size!=4 ||
+             (v_.cap_!=2051 && v_.cap_!=4099) ||
+             st.n_slots!=qsa_stream_cells(reuse_rows)/4 || !qsa_dec_attn_supported(qsa_attn_pools(st),s)) {
+--- a/src/models/qwen4exp/kernels/dec_moe_host.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+@@ -6,13 +6,19 @@
+ int dec_moe_route_blocks(int n_tok, int n_embd) { return 1 + (n_tok * n_embd + kDmThreads - 1) / kDmThreads; }
+ 
+ void dec_moe_route(const DmRouteArgs& a, void* stream) {
+-    if (a.n_tok * a.k > kDmCap || a.n_embd % kDmThreads != 0) {
++    const bool large = a.n_tok * a.k > kDmCap;
++    if (a.n_embd % kDmThreads != 0 ||
++        (large && (a.n_tok > kDmLinearCap / 8 || a.k != 8 || a.n_embd != 2048 || a.n_expert != 256 ||
++                   a.res1 || a.n_x || a.sh_gw || a.xh || a.peer_cap))) {
+         basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
+         std::exit(1);
+     }
+     const int blocks = (a.mode == 1 && a.xq == nullptr && a.sh_gw == nullptr) ? 1 : dec_moe_route_blocks(a.n_tok, a.n_embd);
+     const dim3 grid((unsigned) blocks);
+-    dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
++    if (a.n_tok * a.k > 1024) dm_route_kernel<8><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
++    else if (a.n_tok * a.k > 512) dm_route_kernel<4><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
++    else if (large) dm_route_kernel<2><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
++    else dm_route_kernel<0><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+     check("dec_moe_route");
+ }
+ 
+--- a/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
+@@ -3,10 +3,145 @@
+ 
+ namespace basalt::kernels {
+ namespace {
++
++
++// A3B, one card. Each lane processes one routed entry per group of 32 tokens.
++// Eight experts per token and at most one resident occurrence of each expert
++// per token let a 32-bit mask encode the input order inside a group.
++__device__ __forceinline__ bool linear_hit(const DmRouteArgs& a, int i, int e) {
++    if (e < 0 || e >= 256 || a.res0[e] < 0) return false;
++    for (int j = i & ~7; j < i; ++j)
++        if (a.ids[j] == e) return false;
++    return true;
++}
++
++template<int Parts>
++__device__ __forceinline__ void linear_plan(const DmRouteArgs& a, int tid, int n) {
++    static_assert(kDmThreads == 256 && Parts * 256 <= kDmLinearCap);
++    constexpr int warps = Parts * 8;
++    __shared__ unsigned mask[Parts][256];
++    __shared__ int owner[256], base[256], totals[warps], misses;
++    const bool plan = a.mode != 2, pub = a.mode != 1;
++    const int lane = tid & 31, warp = tid >> 5;
++    int ids[Parts], missing = 0;
++    owner[tid] = Parts * 256;
++    if (tid == 0) misses = 0;
++#pragma unroll
++    for (int p = 0; p < Parts; ++p) mask[p][tid] = 0;
++    __syncthreads();
++#pragma unroll
++    for (int p = 0; p < Parts; ++p) {
++        const int i = tid + p * 256;
++        const int e = i < n ? a.ids[i] : -1;
++        const bool hit = linear_hit(a, i, e);
++        ids[p] = hit ? e : -1;
++        if (plan && hit) {
++            atomicMin(&owner[e], i);
++            atomicOr(&mask[p][e], 1u << (tid >> 3));
++        }
++        if (i < n) {
++            if (plan || a.kinds) a.plan->kind[i] = hit ? 0 : -1;
++            if (pub) {
++                a.ring_m->ids[i] = e;
++                a.ring_m->kind[i] = hit ? 0 : -1;
++            }
++            missing += !hit;
++        }
++    }
++    if (!plan && missing) atomicAdd(&misses, missing);
++    __syncthreads();
++    if (plan) {
++        // Scan pack (group count, entry count) in order of first occurrence.
++        // Both fields stay below 65536 for every supported row count.
++        int rank[Parts], exclusive[Parts];
++#pragma unroll
++        for (int p = 0; p < Parts; ++p) {
++            const int e = ids[p];
++            int count = 0;
++            rank[p] = 0;
++            if (e >= 0) {
++#pragma unroll
++                for (int j = 0; j < Parts; ++j) {
++                    const unsigned bits = mask[j][e];
++                    count += __popc(bits);
++                    if (j < p) rank[p] += __popc(bits);
++                    if (j == p) rank[p] += __popc(bits & ((1u << (tid >> 3)) - 1u));
++                }
++            }
++            const int add = e >= 0 && owner[e] == p * 256 + tid ? 65536 + count : 0;
++            int sum = add;
++#pragma unroll
++            for (int d = 1; d < 32; d <<= 1) {
++                const int other = __shfl_up_sync(0xffffffffu, sum, d);
++                if (lane >= d) sum += other;
++            }
++            if (lane == 31) totals[p * 8 + warp] = sum;
++            exclusive[p] = sum - add;
++        }
++        __syncthreads();
++        if (tid < 32) {
++            int carry = 0;
++#pragma unroll
++            for (int off = 0; off < warps; off += 32) {
++                int value = off + lane < warps ? totals[off + lane] : 0;
++#pragma unroll
++                for (int d = 1; d < 32; d <<= 1) {
++                    const int other = __shfl_up_sync(0xffffffffu, value, d);
++                    if (lane >= d) value += other;
++                }
++                if (off + lane < warps) totals[off + lane] = carry + value;
++                carry += __shfl_sync(0xffffffffu, value, 31);
++            }
++        }
++        __syncthreads();
++#pragma unroll
++        for (int p = 0; p < Parts; ++p) {
++            const int e = ids[p], w = p * 8 + warp;
++            if (e >= 0 && owner[e] == p * 256 + tid) {
++                const int prefix = exclusive[p] + (w ? totals[w - 1] : 0);
++                const int g = prefix >> 16, slot = a.res0[e];
++                a.plan->start[g] = base[e] = prefix & 65535;
++                const auto off = a.slot_off ? (size_t) a.slot_off[slot] : (size_t) slot * a.blob;
++                a.plan->ptr[g] = (unsigned long long) (a.cache_base + off);
++            }
++        }
++        if (tid == 0) {
++            const int total = totals[warps - 1], groups = total >> 16, hits = total & 65535;
++            a.plan->counts[0] = groups;
++            a.plan->counts[1] = a.plan->start[groups] = hits;
++            misses = n - hits;
++        }
++        __syncthreads();
++#pragma unroll
++        for (int p = 0; p < Parts; ++p) {
++            const int e = ids[p];
++            if (e < 0) continue;
++            const int where = base[e] + rank[p];
++            a.plan->dst[where] = tid + 256 * p;
++            a.plan->tok[where] = (tid >> 3) + 32 * p;
++        }
++    }
++    if (tid == 0) {
++        if (plan || a.kinds) {
++            a.plan->counts[2] = 0;
++            a.plan->counts[3] = misses;
++        }
++        if (pub) {
++            a.ring_m->n_tok = a.n_tok;
++            a.ring_m->layer = a.layer;
++            a.ring_m->n_vram = n - misses;
++            a.ring_m->n_peer = 0;
++            a.ring_m->n_cpu = misses;
++        }
++    }
++}
++
++
+ 
+ // Block 0 plans CUDA0's groups and publishes the ring's header; the other blocks quantize the FFN input (256 values
+ // each) into the device q8_1 rows and, for the tiers that need them, into mapped memory.  The last block to finish
+ // rings both doorbells.  Mode 1 keeps only the plan and the device rows, mode 2 only the ring (DmRouteArgs::mode).
++template<int Parts>
+ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
+     __shared__ int32_t s_ids[kDmCap], s_kind[kDmCap], s_first[kDmCap], s_cnt[kDmCap], s_gstart[kDmCap];
+     __shared__ int32_t s_gidx[kDmCap], s_pos[kDmCap];
+@@ -16,102 +151,117 @@
+     pdl_wait();   // DEC_PDL2: launched during the router's tail
+     if (tid == 0) { s_ncpu = 0; s_npeer = 0; }
+     if (tid < kDmMaxX) s_nx[tid] = 0;
+-    if (tid < n) s_ids[tid] = a.ids[tid];
+-    __syncthreads();
+-    if (tid < n) {
+-        const int32_t e = s_ids[tid];
+-        // an id past the table or repeated within its token goes to the CPU pool: a device group then holds at most
+-        // one entry per token (at most the window rows; the persistent kernels run a longer group as tiles)
+-        bool ok = e >= 0 && e < a.n_expert;
+-        for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
+-        s_kind[tid] = ok ? dm_tier(a, e) : -1;
+-    }
+-    __syncthreads();
+-    if (a.peer_cap > 0) {   // the peer's groups past peer_cap (distinct ids in routing order) go to the CPU pool
+-        __shared__ int32_t s_pf[kDmCap];
+-        int first = tid;
+-        const bool pe = tid < n && s_kind[tid] == 2;
+-        if (pe)
+-            for (int j = 0; j < tid; ++j)
+-                if (s_ids[j] == s_ids[tid] && s_kind[j] == 2) { first = j; break; }
+-        if (tid < kDmCap) s_pf[tid] = pe && first == tid;
+-        __syncthreads();
+-        int rank = 0;
+-        if (pe)
+-            for (int j = 0; j < first; ++j) rank += s_pf[j];
+-        __syncthreads();
+-        if (pe && rank >= a.peer_cap) s_kind[tid] = -1;
+-        __syncthreads();
+-    }
+-    if (tid < n) {
+-        if (s_kind[tid] < 0) atomicAdd(&s_ncpu, 1);
+-        else if (s_kind[tid] == 2) atomicAdd(&s_npeer, 1);
+-        else if (s_kind[tid] >= 3) atomicAdd(&s_nx[s_kind[tid] - 3], 1);
+-    }
+-    __syncthreads();
+-    int npeers = s_npeer;   // every peer's entries
+-    for (int q = 0; q < a.n_x; ++q) npeers += s_nx[q];
++    int npeers = 0;
+     const bool plan = a.mode != 2, pub = a.mode != 1;
+-    if (blockIdx.x == 0 && !plan) {   // the ring's header only
++    if constexpr (Parts > 0) {
++        if (blockIdx.x == 0) {
++            linear_plan<Parts>(a, tid, n);
++        } else if (pub) {
++            // Each block publishes just one row fragment. The CPU needs that row on a miss.
++            const int first = ((int) blockIdx.x - 1) & ~7;
++            const bool cpu = tid < 8 && !linear_hit(a, first + tid, a.ids[first + tid]);
++            const int needed = __syncthreads_or(cpu);
++            if (tid == 0) s_ncpu = needed;
++            __syncthreads();
++        }
++    } else {
++        if (tid < n) s_ids[tid] = a.ids[tid];
++        __syncthreads();
+         if (tid < n) {
+-            a.ring_m->ids[tid] = s_ids[tid];
+-            a.ring_m->kind[tid] = s_kind[tid];
+-            if (a.kinds) a.plan->kind[tid] = s_kind[tid];
+-        }
+-        if (a.kinds && tid == 0) {
+-            a.plan->counts[2] = npeers;
+-            a.plan->counts[3] = s_ncpu;
+-        }
+-        int ne = 0;
+-        for (int j = 0; j < n; ++j) ne += s_kind[j] == 0;
+-        if (tid == 0) {
+-            DmRing* r = a.ring_m;
+-            r->n_tok = a.n_tok;
+-            r->layer = a.layer;
+-            r->n_vram = ne;
+-            r->n_peer = s_npeer;
+-            r->n_cpu = s_ncpu;
+-        }
+-        dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, ne, s_ncpu);
+-    } else if (blockIdx.x == 0) {
+-        DmPlan* p = a.plan;
+-        dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, p->start, &s_ng, &s_ne);
++            const int32_t e = s_ids[tid];
++            // an id past the table or repeated within its token goes to the CPU pool: a device group then holds at most
++            // one entry per token (at most the window rows; the persistent kernels run a longer group as tiles)
++            bool ok = e >= 0 && e < a.n_expert;
++            for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
++            s_kind[tid] = ok ? dm_tier(a, e) : -1;
++        }
++        __syncthreads();
++        if (a.peer_cap > 0) {   // the peer's groups past peer_cap (distinct ids in routing order) go to the CPU pool
++            __shared__ int32_t s_pf[kDmCap];
++            int first = tid;
++            const bool pe = tid < n && s_kind[tid] == 2;
++            if (pe)
++                for (int j = 0; j < tid; ++j)
++                    if (s_ids[j] == s_ids[tid] && s_kind[j] == 2) { first = j; break; }
++            if (tid < kDmCap) s_pf[tid] = pe && first == tid;
++            __syncthreads();
++            int rank = 0;
++            if (pe)
++                for (int j = 0; j < first; ++j) rank += s_pf[j];
++            __syncthreads();
++            if (pe && rank >= a.peer_cap) s_kind[tid] = -1;
++            __syncthreads();
++        }
+         if (tid < n) {
+-            const int32_t kd = s_kind[tid];
+-            p->kind[tid] = kd;
+-            if (kd == 0) {
+-                p->dst[s_pos[tid]] = tid;
+-                p->tok[s_pos[tid]] = tid / a.k;
+-                if (s_first[tid]) {
+-                    const int32_t slot = a.res0[s_ids[tid]];
+-                    p->ptr[s_gidx[tid]] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
+-                                                                                              : (size_t) slot * (size_t) a.blob));
++            if (s_kind[tid] < 0) atomicAdd(&s_ncpu, 1);
++            else if (s_kind[tid] == 2) atomicAdd(&s_npeer, 1);
++            else if (s_kind[tid] >= 3) atomicAdd(&s_nx[s_kind[tid] - 3], 1);
++        }
++        __syncthreads();
++        npeers = s_npeer;   // every peer's entries
++        for (int q = 0; q < a.n_x; ++q) npeers += s_nx[q];
++        if (blockIdx.x == 0 && !plan) {   // the ring's header only
++            if (tid < n) {
++                a.ring_m->ids[tid] = s_ids[tid];
++                a.ring_m->kind[tid] = s_kind[tid];
++                if (a.kinds) a.plan->kind[tid] = s_kind[tid];
++            }
++            if (a.kinds && tid == 0) {
++                a.plan->counts[2] = npeers;
++                a.plan->counts[3] = s_ncpu;
++            }
++            int ne = 0;
++            for (int j = 0; j < n; ++j) ne += s_kind[j] == 0;
++            if (tid == 0) {
++                DmRing* r = a.ring_m;
++                r->n_tok = a.n_tok;
++                r->layer = a.layer;
++                r->n_vram = ne;
++                r->n_peer = s_npeer;
++                r->n_cpu = s_ncpu;
++            }
++            dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, ne, s_ncpu);
++        } else if (blockIdx.x == 0) {
++            DmPlan* p = a.plan;
++            dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, p->start, &s_ng, &s_ne);
++            if (tid < n) {
++                const int32_t kd = s_kind[tid];
++                p->kind[tid] = kd;
++                if (kd == 0) {
++                    p->dst[s_pos[tid]] = tid;
++                    p->tok[s_pos[tid]] = tid / a.k;
++                    if (s_first[tid]) {
++                        const int32_t slot = a.res0[s_ids[tid]];
++                        p->ptr[s_gidx[tid]] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
++                                                                                                  : (size_t) slot * (size_t) a.blob));
++                    }
+                 }
++                if (pub) {
++                    a.ring_m->ids[tid] = s_ids[tid];
++                    a.ring_m->kind[tid] = kd;
++                }
++            }
++            if (tid == 0) {
++                p->counts[0] = s_ng;
++                p->counts[1] = s_ne;
++                p->counts[2] = npeers;
++                p->counts[3] = s_ncpu;
++            }
++            if (tid == 0 && pub) {
++                DmRing* r = a.ring_m;
++                r->n_tok = a.n_tok;
++                r->layer = a.layer;
++                r->n_vram = s_ne;
++                r->n_peer = s_npeer;
++                r->n_cpu = s_ncpu;
+             }
+             if (pub) {
+-                a.ring_m->ids[tid] = s_ids[tid];
+-                a.ring_m->kind[tid] = kd;
+-            }
+-        }
+-        if (tid == 0) {
+-            p->counts[0] = s_ng;
+-            p->counts[1] = s_ne;
+-            p->counts[2] = npeers;
+-            p->counts[3] = s_ncpu;
+-        }
+-        if (tid == 0 && pub) {
+-            DmRing* r = a.ring_m;
+-            r->n_tok = a.n_tok;
+-            r->layer = a.layer;
+-            r->n_vram = s_ne;
+-            r->n_peer = s_npeer;
+-            r->n_cpu = s_ncpu;
+-        }
+-        if (pub) {
+-            __syncthreads();   // s_ne is final
+-            dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, s_ne, s_ncpu);
+-        }
+-    } else {
++                __syncthreads();   // s_ne is final
++                dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, s_ne, s_ncpu);
++            }
++        }
++    }
++    if (blockIdx.x != 0) {
+         const long long i = (long long) (blockIdx.x - 1) * kDmThreads + tid;
+         const long long nv = (long long) a.n_tok * a.n_embd;
+         void* xq = plan ? a.xq : a.xq_pub;
+@@ -124,7 +274,7 @@
+                 ((uint32_t*) a.xh_m)[(i >> 4) * 8 + (i & 7)] =
+                     pack_half2(xi, a.x[i + 8]);
+         }
+-        if (plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
++        if (Parts == 0 && plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
+             __shared__ float s_gp[kDmThreads / 32];
+             float pr = 0.0f;
+             if (i < nv) pr = __fmul_rn(a.x[i], __uint_as_float((uint32_t) a.sh_gw[i % a.n_embd] << 16));
+--- a/src/models/qwen4exp/kernels/kv_stream.cu
++++ b/src/models/qwen4exp/kernels/kv_stream.cu
+@@ -342,7 +342,13 @@
+                              "slot twice", (long long) m.n_slots, RT);
+         std::exit(1);
+     }
+-    const auto map=window(m,slots.reuse,int(n_q),0,int(n_q));
++    auto map=window(m,slots.reuse,int(n_q),0,int(n_q));
++    if (slots.reuse && n_q > 16) {
++        // Solo-only arena allocated by Verifier::carve, one page per possible miss.
++        map.extra_pages = int(n_q) * 514;
++        map.miss_block = reinterpret_cast<int32_t*>(slots.reuse + map.extra_pages * 2 * KvReuse::page_bytes);
++        map.miss_slot = map.miss_block + map.max_claims;
++    }
+     launch_pdl(resolve_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) n_q), dim3(RT), 0, (cudaStream_t) stream,
+                map, ids, steps, (int) cap, (int) s.page_size);
+     check("resolve");
+--- a/src/models/qwen4exp/kernels/qsa_dec_fused_body.inc
++++ b/src/models/qwen4exp/kernels/qsa_dec_fused_body.inc
+@@ -217,12 +217,12 @@
+             const float a = values[pair], z = values[pair + ROT / 2];
+             y = d < ROT / 2 ? a * c - z * sn : a * sn + z * c;
+         }
+-        pooled[std::size_t(b) * ps + d] = y;
++        qsa_store_pooled<ID>(pooled + std::size_t(b) * ps, ps, d, y);
+         if (pos == 0) {
+             dead[d] = y;
+             dd = y;
+         } else {
+-            pooled[std::size_t(b + 1) * ps + d] = dd;
++            qsa_store_pooled<ID>(pooled + std::size_t(b + 1) * ps, ps, d, dd);
+         }
+         if (d == 0 && pos != 0) *block_pos = rope_pos;
+     }
+--- a/src/models/qwen4exp/kernels/qsa_select_entry.cuh
++++ b/src/models/qwen4exp/kernels/qsa_select_entry.cuh
+@@ -37,7 +37,7 @@
+         core::end_engine(1);
+     }
+     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
+-    if (nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
++    if (active_blocks <= 0 && (nq <= MQ || (skip_identity && nq <= 256))) {   // no active count: decode (captured or not) and prefill's pooled16
+         static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
+         int dev = 0;
+         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+--- a/src/models/qwen4exp/load/cache_size.cpp
++++ b/src/models/qwen4exp/load/cache_size.cpp
+@@ -211,8 +211,9 @@
+         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
+         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
+         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
+-        const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
++        int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
+                                           (int64_t) expert_total_bytes, window_b);
++        rows = with_copy_rows(rows, o.batch, multi_gpu);
+         o.window_rows = rows;
+         context.window_arena_planned =
+             o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
+--- a/src/models/qwen4exp/load/memory_plan.cpp
++++ b/src/models/qwen4exp/load/memory_plan.cpp
+@@ -400,7 +400,7 @@
+         if (!core::Dflash2Config::from_meta(meta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
+         const core::Json* d2 = meta.get("dflash2");
+         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
+-        k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
++        k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, generate::with_copy_rows(window_rows(o), o.batch, split), k.srcs.dflash2.bytes, head);
+     }
+     k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
+     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
+@@ -547,8 +547,9 @@
+     const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_bytes(la, rows); };
+     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
+     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
+-    const int rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
++    int rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
+                                                 (int64_t) experts_bytes, window_b);
++    rows = generate::with_copy_rows(rows, o.batch, split);
+     r.window_rows = rows;
+     const uint64_t graph_budget =
+         generate::batch_graph_budget(rows, sizing_free - fixed - window_b(rows) - (int64_t) experts_bytes, batch_windows);
+--- a/src/models/qwen4exp/load/sessions.cpp
++++ b/src/models/qwen4exp/load/sessions.cpp
+@@ -8,6 +8,7 @@
+ #include "basalt/models/vram_reserve.hpp"
+ #include "models/qwen4exp/cli/kv_batch.hpp"
+ #include "context.hpp"
++#include "window_rows.hpp"
+ #include "basalt/models/qwen4exp/decode/index_tiers.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_reuse.hpp"
+ #include "basalt/models/qwen4exp/decode/index_budget.hpp"
+@@ -781,6 +782,8 @@
+     }
+     // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
+     basalt::core::Dflash2Drafter dflash2;
++    const int tap_rows = with_copy_rows(window_rows(o), o.batch, multi_gpu);
++    if (tap_rows > window_rows(o)) o.window_rows = tap_rows;
+     if (!o.dflash2.empty() && o.spec >= 2 &&
+         !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
+                       basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
+--- a/src/models/qwen4exp/load/weights.cpp
++++ b/src/models/qwen4exp/load/weights.cpp
+@@ -2,6 +2,7 @@
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "context.hpp"
++#include "window_rows.hpp"
+ #include "basalt/core/loader.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include <cuda_runtime.h>
+@@ -64,7 +65,7 @@
+             return 1;
+         }
+         df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
+-                                                            basalt::models::qwen4exp::window_rows(o), srcs.dflash2.bytes,
++                                                            with_copy_rows(window_rows(o), o.batch, multi_gpu), srcs.dflash2.bytes,
+                                                             head_bytes);
+     }
+     // the DMTP drafter's bytes: the full-attention rings hold the context ceiling, capped at 262144 cells (v1)
+--- a/src/models/qwen4exp/load/window_rows.hpp
++++ b/src/models/qwen4exp/load/window_rows.hpp
+@@ -1,10 +1,21 @@
+ #pragma once
++#include "basalt/core/diag.hpp"
+ #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include <algorithm>
+ #include <cstdint>
+ 
+ namespace basalt::models::qwen4exp::generate {
++
++// The drafter allocates its taps before the expert cache is sized. Fixed-size
++// caches bypass auto_window_rows entirely. Give both the same minimum capacity.
++inline int with_copy_rows(int rows, int batch, bool split) {
++    const double w = basalt::core::exp_flag("wide_copy");
++    if (!split && batch == 16 && w > 32 && w <= basalt::kernels::kVerifyMaxT &&
++        w == (int) w && (int) w % 4 == 0)
++        return std::max(rows, (int) w);
++    return rows;
++}
+ 
+ /// Batch window row count for an auto-sized expert cache: every slot's whole draft window when every expert fits beside
+ /// it, else the widest step that keeps every expert resident. When experts already spill at the minimum floor, keeps up
+--- a/src/models/qwen4exp/serve/engine.hpp
++++ b/src/models/qwen4exp/serve/engine.hpp
+@@ -686,7 +686,7 @@
+     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
+     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
+     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
+-    int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
++    int32_t solo_out[256] = {};
+     int solo_rows_ = 0, solo_T_ = 0;
+     int64_t solo_pos_ = 0;
+     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
+--- a/src/models/qwen4exp/serve/session.cpp
++++ b/src/models/qwen4exp/serve/session.cpp
+@@ -55,12 +55,23 @@
+ // With every expert resident (the zero-doorbell graph) no row is host-planned: drafts fill the whole window, and slots whose
+ // whole draft windows fill two windows or more run as that many full windows a round (a window reads every expert once,
+ // so a draft row it holds costs little; one window would cut each slot to a few rows).
++int Session::copy_width() const {
++    static const int width = (int) basalt::core::exp_flag("wide_copy");
++    const bool enabled = width >= 16 && width <= 256 && width % 4 == 0 &&
++                         e_.ver.max_t() >= width && e_.ver.dm_rows() >= width;
++    return enabled && e_.df_on && !e_.dm_on && !e_.multi_gpu && !e_.o.reproducible &&
++           e_.S == 8 && e_.ver.max_t() >= 16 && e_.solo_b_ == b_ && e_.solo_bound_ &&
++           e_.slots_running_ == 1 && !e_.read_others_ && !e_.solo_off_ &&
++           basalt::core::qsa_reuse_rows() == 2 && basalt::core::qsa_budget_policy() == 0 ? width : 0;
++}
++
+ int Session::round_rows(int slots) const {
++    if (slots == 1 && copy_width()) return copy_width();
+     if (e_.ver.zero_doorbell()) {
+         const int b = batch_rows(), want = slots * max_window();
+         return b > 0 && want >= 2 * b ? want / b * b : b;
+     }
+-    const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyHostPlanRows;
++    const int dm = e_.ver.dm_rows() > 0 ? std::min(32, e_.ver.dm_rows()) : basalt::kernels::kVerifyHostPlanRows;
+     return std::min(batch_rows(), std::max(slots, dm));
+ }
+ 
+@@ -68,6 +79,7 @@
+ // drafts down to a warmed count so decode avoids padding, while un-trimmable windows (prompt folding, C > 32)
+ // pad up in Verifier::stage_batch with zero mid-run captures
+ int Session::window_rows_class(int rows) const {
++    if (rows >= 16 && rows <= copy_width()) return rows;
+     static const auto batch = batch_draft_tuning();
+     if ((batch.graph_step > 1 || batch.graph_cap) && !e_.o.reproducible && !solo_now() && e_.df_on &&
+         !e_.dm_on && e_.stages.empty() && rows > 8 && rows <= 32) {
+@@ -122,12 +134,17 @@
+ // a round packs a window whose experts the host plans to at most kVerifyHostMaxT rows
+ int Session::batch_rows() const {
+     if (e_.solo() || e_.turns) return 0;
++    // Temporary KV pages support 32 segmented rows, even when the solo
++    // verifier has a larger arena. Forced prompt rows also use this cap.
++    if (basalt::core::qsa_reuse_rows() > 0) return std::min(32, e_.ver.max_t());
+     return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
+ }
+ // a window holds up to the verifier's rows in either mode: experts leaving VRAM between a window's packing and its run turn
+ // it into a host-planned one, whose tables hold as many rows (expert_dispatch.cpp's kMaxWindowRows)
+ int Session::batch_capacity() const {
+     if (e_.solo() || e_.turns) return 0;
++    // decode_batch dispatches a single request to decode_window directly.
++    if (basalt::core::qsa_reuse_rows() > 0) return std::min(32, e_.ver.max_t());
+     return std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t());
+ }
+ int Session::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+@@ -238,6 +255,7 @@
+     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
+     if (solo_win_ || r.pos == 0) clear_drawn();
+     if (solo_win_) return e_.solo_window(*this, r);
++    if (r.n_tokens > 8) return {Status::Error, "wide copy needs a solo graph"};
+     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
+     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
+     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+--- a/src/models/qwen4exp/serve/session.hpp
++++ b/src/models/qwen4exp/serve/session.hpp
+@@ -50,6 +50,7 @@
+     basalt::model::Result round_begin(int running) override;
+     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
+     int max_window() const override;
++    int copy_width() const override;
+     int prompt_fold_window() const override;
+     int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
+     int own_window(const float* chance, int n, int64_t pos) const override;
+--- a/src/models/qwen4exp/serve/solo.cpp
++++ b/src/models/qwen4exp/serve/solo.cpp
+@@ -112,7 +112,7 @@
+ 
+ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeRequest& r) {
+     const int b = slot.slot();
+-    constexpr int MR = basalt::kernels::kVerifySegMaxT;
++    constexpr int MR = 256;
+     const int owner = solo_b_ >= 0 ? solo_b_ : b;
+     const int drawn_n = std::exchange(solo_drawn_n_, 0);
+     std::string e;
+--- a/src/program/serve/batch_round.cpp
++++ b/src/program/serve/batch_round.cpp
+@@ -318,7 +318,7 @@
+         } else if (slot_session(slots_in[0]).own_window(s0.dprob, s0.n_dr, s0.p) > 0) {
+             int64_t max_pos = 0;
+             for (int i = 0; i < n_local; ++i) max_pos = std::max(max_pos, bs[(size_t) slots_in[(size_t) i]].p);
+-            spec_cap = max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, kShortSpecCap);
++            spec_cap = total_act == 1 && s0.copy_rows > 0 ? std::min(cap, s0.copy_rows) : max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, kShortSpecCap);
+             const int row_cap = std::min(cap, std::max(n_local, spec_cap));
+             per_slot_cap = std::min(row_cap, slot_cap_by_n);
+             for (int i = 0; i < n_local; ++i) {
+@@ -529,7 +529,13 @@
+     const auto ms_since = [](const Clock::time_point t0) {
+         return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+     };
+-    const int batch_cap = slot_session(act[0]).batch_rows();
++    int batch_cap = slot_session(act[0]).batch_rows();
++    // Do not let the capacity of one linear proposal leak into a segmented
++    // window, even when the active set changes between drafting and verify.
++    if (batch_cap > 0 && lone_round && !any_reading) {
++        const int proposal = bs[(size_t) act[0]].copy_rows;
++        if (proposal > batch_cap && proposal <= slot_session(act[0]).copy_width()) batch_cap = proposal;
++    }
+     if (batch_cap <= 0) {
+         if (act.size() >= 2 && !any_reading && all_act_pipe_ok()) {
+             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -72,6 +72,8 @@
+             basalt::log::error("basalt serve", "--grammar on: %s", gerr.c_str());
+             return 2;
+         }
++        if (pv.vocab) series_zero = basalt::spec::SeriesDraft::decimal_zero(pv.vocab->size(),
++            [&](int32_t id) -> const std::string& { return pv.vocab->bytes(id); });
+         vocab_ = std::move(pv);
+     }
+     {
+--- a/src/program/serve/session_swap.cpp
++++ b/src/program/serve/session_swap.cpp
+@@ -71,7 +71,7 @@
+ bool SessionRuntime::swap_in(int b) {
+     BSlot& sl = bs[(size_t) b];
+     basalt::model::ModelSession& s = *sessions_[(size_t) b];
+-    const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
++    const int64_t want = std::min<int64_t>(sl.p + std::max(s.max_window(), sl.copy_rows), o.max_context);
+     // idle conversations leave VRAM for it first (pool_back), as for any running slot
+     if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
+     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
+@@ -156,7 +156,7 @@
+             pool_ready_[(size_t) b] = 0;
+             continue;
+         }
+-        const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
++        const int64_t want = std::min<int64_t>(sl.p + std::max(sessions_[(size_t) b]->max_window(), sl.copy_rows), o.max_context);
+         if (lease && std::min(want,sl.kv_end)>sl.kv_claim) {
+             const auto live=grants(b);
+             const auto limit=session().kv_admission_limit();
+--- a/src/program/serve/slot_window.cpp
++++ b/src/program/serve/slot_window.cpp
+@@ -42,6 +42,7 @@
+         return;
+     }
+     const int own_limit = s.window_limit(sl.p);
++    if (!lone_round || limit < sl.copy_rows) sl.copy_rows = 0;
+     const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
+                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
+     const int own = s.own_window(sl.dprob, sl.n_dr, sl.p);
+@@ -51,7 +52,11 @@
+     w.from_grammar = false;
+     w.n_neural = 0;
+     w.match = 0;
+-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
++    if (sl.copy_rows >= 16 && lone_round && limit >= sl.copy_rows && s.copy_width() >= sl.copy_rows &&
++        own_limit == 0 && slot_context(b) - sl.p >= sl.copy_rows && sl.max_new - sl.produced >= sl.copy_rows) {
++        w.T = sl.copy_rows;
++        w.from_sfx = true;
++    } else if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
+         const int k = sl.sfx->propose(most - 1, sl.sbuf);
+         w.match = sl.sfx->last_match();
+         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+@@ -72,7 +77,9 @@
+     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+     bool grammar_added = false;
+     w.n_neural = w.from_sfx ? 0 : (T - 1);
+-    if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
++    // Wide drafts are independent guesses. Do not clamp them to the neural draft limit.
++    // The acceptance loop still scans each emitted token and redraws under the grammar mask.
++    if (T <= most && sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
+         const int n_in = T - 1;
+         const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
+         const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
+@@ -297,10 +304,35 @@
+     w.a = a;
+     w.line = line;
+     w.fin = fin;
+-    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
++    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(std::min(T, s.max_window()), s.max_window()) : 0;
+     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
+     // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
+     // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
++    if (T >= 16 && w.from_sfx) sl.series.feedback(a, T - 1);
++    sl.copy_rows = 0;
++    const auto& sampler = slot_sampling[(size_t) b];
++    // Verify independent proposals using a target draw at each absolute position. Keep
++    // phase changes and penalty windows on the regular path.
++    const bool independent = sampler.think_temperature < 0 &&
++        (sampler.greedy || sampler.temperature <= 0 || (sampler.top_k > 0 && sampler.top_k <= 64));
++    const int width = basalt::spec::SeriesDraft::tile(std::min<int64_t>(sl.max_new - sl.produced, ctx - sl.p), s.copy_width());
++    if (fin == nullptr && lone_round && sl.sfx && width &&
++        independent && !sl.pen_n && !sl.script_guard.on && sl.lp_top < 0 &&
++        sl.max_new - sl.produced >= 16 && ctx - sl.p >= 16 && !s.window_limit(sl.p)) {
++        // Independent experiment controls for numerical series and prompt reuse.
++        // The suffix table in session_request.cpp searches up to 64 tokens back.
++        static const bool series_on = basalt::core::exp_flag("wide_series", 1) != 0;
++        static const int match = (int) std::clamp(basalt::core::exp_flag("wide_match", 32), 0.0, 64.0);
++        static const double after = basalt::core::exp_flag("wide_after", 0);
++        if ((series_on && series_zero >= 0 && sl.produced >= 36 && (size_t)(sl.produced-1) <= sl.ids.size() &&
++             sl.series.propose(std::span<const int32_t>(sl.ids).last(sl.produced-1), sl.x,
++                               series_zero, std::span<int32_t>(sl.sbuf, width - 1))) ||
++            (match > 0 && sl.produced >= after && sl.sfx->propose(width - 1, sl.sbuf) == width - 1 &&
++             sl.sfx->last_match() >= match)) {
++            sl.copy_rows = width;
++            w.want = 0;
++        }
++    }
+     if (w.want > 0 && sl.sfx && lone_round) {
+         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
+         const int m = sl.sfx->last_match();
+@@ -430,7 +462,8 @@
+     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
+     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
+     if (fin == nullptr) {
+-        if (w.solo || !w.drafting) {
++        if (T >= 16 && w.from_sfx) { /* Independent proposals do not train the neural policy. */ }
++        else if (w.solo || !w.drafting) {
+             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
+             if (!w.from_grammar) {
+                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
+--- a/src/program/serve/slot_window.hpp
++++ b/src/program/serve/slot_window.hpp
+@@ -20,7 +20,7 @@
+     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
+     int match = 0;
+     std::vector<int32_t> win, out, history;
+-    float chance[basalt::spec::DraftPolicy::kMaxT] = {};
++    float chance[256] = {};
+     Clock::time_point round0, tw0, tw1;
+     basalt::model::DecodeRequest d;
+     // set by slot_window_accept: the accepted drafts, the rows the slot keeps, the tokens' line, the finish reason, the
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -1,5 +1,6 @@
+ // src/program/serve/state.hpp - the server's state every model shares, and what a model answers.
+ #pragma once
++#include "basalt/spec/series_draft.hpp"
+ 
+ #include "../cli/tokens.hpp"
+ #include "batch_plan.hpp"
+@@ -306,6 +307,7 @@
+     std::string& err;
+     const int64_t& n_vocab;
+     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;
++    int series_zero = -1;
+     std::shared_ptr<const basalt::program::ScriptVocab> script_vocab;
+     // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens it
+     // has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the saved
+@@ -502,8 +504,10 @@
+         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
+         RowTrust row_trust{};
+         int n_dr = 0;
++        basalt::spec::SeriesDraft series;
++        int copy_rows = 0;
+         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+-        int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
++        int32_t sbuf[256] = {};
+         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
+         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
+         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE

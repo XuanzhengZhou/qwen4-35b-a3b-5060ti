@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>宽投机 | 按 Agent 工作量估算收益</title>
+<style>
+:root{--bg:#f6f6f2;--paper:#fff;--ink:#172d30;--muted:#485d63;--line:#d9e2de;--accent:#036354;--tint:#dff2eb;--warm:#98470e;--fixed:#506680;--track:#edf1f1;--focus:#1159c5}
+@media(prefers-color-scheme:dark){:root{--bg:#131d1e;--paper:#1b2729;--ink:#ecf4f3;--muted:#afc6c7;--line:#3a5054;--accent:#69debd;--tint:#163c33;--warm:#ffc394;--fixed:#b0c7dc;--track:#32474a;--focus:#a6cbff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main,footer,header{max-width:1100px;margin:auto;padding:0 26px}header{padding-top:30px}h1,h2,h3,p{margin:0}
+.eyebrow{display:flex;justify-content:space-between;font-size:.82rem;letter-spacing:.06em;gap:10px;flex-wrap:wrap;padding:0 0 14px;border-bottom:1px solid var(--line);font-weight:650;color:var(--accent)}
+h1{text-wrap:balance;font-size:clamp(1.75rem,4vw,2.7rem);line-height:1.25;letter-spacing:-.035em;margin:24px 0 8px}h2{font-size:1.22rem;line-height:1.45}p,.note{color:var(--muted)}.note,td,th,summary,footer{font-size:.9rem}
+section{padding:24px;background:var(--paper);border:1px solid var(--line);border-radius:16px;margin-top:20px}
+label,legend{font-weight:650}button,select,input{font:inherit;color:inherit;accent-color:var(--accent)}button,select{border:1px solid var(--line);background:var(--paper);border-radius:9px;min-height:42px;padding:6px 13px;cursor:pointer}
+select{width:100%}button:hover,button[aria-pressed="true"]{background:var(--tint);color:var(--accent);border-color:var(--accent)}:focus-visible{outline:3px solid var(--focus);outline-offset:4px}
+.controls{display:grid;grid-template-columns:1fr 1.2fr;gap:24px;padding-bottom:22px;border-bottom:1px solid var(--line)}
+.controls>div{min-width:0}.head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.choices{display:flex;gap:8px;flex-wrap:wrap;align-items:center}#percent{color:var(--accent);font-size:1.5rem;font-weight:750}
+#share{display:block;width:100%;margin:5px 0 10px;height:25px;cursor:pointer}#set{margin-top:9px}#omit{width:19px;height:19px;margin:0}.toggle{display:flex;align-items:center;gap:8px;margin-top:16px;font-size:.88rem;font-weight:500}#reset{font-size:.88rem}
+#lead{font-size:clamp(1.1rem,2.4vw,1.48rem);line-height:1.55;font-weight:700;padding:18px 0 4px;color:var(--ink)}
+#context{min-height:1.6em}.metric{margin:20px 0 10px}.metric button{font-size:.93rem}
+table{width:100%;border-collapse:collapse;text-align:right}tr{border-bottom:1px solid var(--line)}tbody tr:last-child{border:0}
+th,td{padding:10px 5px;white-space:nowrap}th{color:var(--muted);font-weight:600}th:first-child,td:first-child{text-align:left}
+td:first-child{font-weight:680}.number{font-weight:650}.bar{height:12px;border-radius:4px;background:var(--track);position:relative}
+.level{height:100%;background:var(--accent);border-radius:inherit}.base .level{background:var(--fixed)}
+.track{width:30%;padding-left:12px;padding-right:12px}.tick{position:absolute;top:-4px;height:20px;border-left:2px solid var(--ink)}
+.pos{color:var(--accent)}.neg{color:var(--warm)}.gap{margin-top:15px}small{font-size:.75rem;color:var(--muted);font-weight:400}
+details{margin-top:16px}summary{cursor:pointer;color:var(--accent);font-weight:650}details p{font-size:.9rem;margin-top:9px}
+footer{padding-top:20px;padding-bottom:36px;color:var(--muted)}.stack{display:grid;grid-template-columns:1fr 1fr;gap:25px}
+@media(max-width:820px){.stack,.controls{grid-template-columns:1fr;gap:14px}.track{width:22%}.wide{display:none}}
+@media(max-width:580px){main,footer,header{padding-left:12px;padding-right:12px}header{padding-top:17px}
+section{padding:15px 12px;border-radius:12px;margin-top:14px}.note,.metric button,.choices button,.toggle,summary,footer{font-size:.83rem}
+.eyebrow{gap:3px;font-size:.76rem}.metric button,.choices button{padding:5px 9px}th,td{font-size:.79rem;padding:9px 2px}
+.track{width:20%;padding:0 8px}.mid{display:none}.bar{height:9px}.tick{height:17px}.choices{gap:6px}.metric{display:grid;grid-template-columns:1fr 1fr}.metric button{min-width:0}h1{margin-top:17px}h2{font-size:1.08rem}}
+@media(max-width:360px){.track{display:none}}
+</style>
+</head>
+<body>
+<header>
+<div class="eyebrow"><span>RTX 5060 Ti　/　16 GiB　/　Qwen4-35B-A3B</span><span>2026.12.24　单机复测</span></div>
+<h1>长写入有多少，宽投机能省多少？</h1>
+<p>选择一组真实工具任务，调整长写入比例。所有比较都以仅修复索引的对照版 F为基线。</p>
+</header>
+<main>
+<section aria-label="任务配比与结果">
+<div class="controls">
+<div>
+<label for="set">Agent 工作负载</label>
+<select id="set"><option value="field">日常任务 · 默认采样</option><option value="mix">受控混合 · 固定种子</option></select>
+<label class="toggle"><input type="checkbox" id="omit">排除 API 修复题，检查慢例影响</label>
+</div>
+<div>
+<div class="head"><label for="share">长写入占任务数</label><output for="share" id="percent"></output></div>
+<input type="range" min="0" max="100" step="0.01" id="share" aria-describedby="range-note">
+<div class="choices"><button type="button" id="reset">实测配比</button><button type="button" data-q="0">全短</button><button type="button" data-q="50">各半</button><button type="button" data-q="100">全长</button></div>
+</div>
+</div>
+<p id="lead" aria-live="polite"></p>
+<p class="note" id="context"></p>
+<div id="metric" role="group" aria-label="比较指标" class="choices metric">
+<button type="button" data-m="strict">严格通过 / 分</button>
+<button type="button" data-m="file">合格文件 / 分</button>
+<button type="button" data-m="wall">秒 / 任务</button>
+<button type="button" data-m="joules">焦耳 / 通过</button>
+</div>
+<table aria-label="不同宽度在当前任务比例下的加权估算">
+<thead><tr><th scope="col">宽度</th><th class="track" scope="col">相对分布</th><th id="unit" scope="col">通过/分</th><th scope="col">收益</th><th scope="col" class="mid">严格率</th><th scope="col" class="wide">短题通过</th><th scope="col" class="wide">长题通过</th></tr></thead>
+<tbody id="agents"></tbody>
+</table>
+<p class="note gap" id="range-note"></p>
+<details><summary>估算方法与限制</summary>
+<p>长写入包括整文件重写、配置或源码迁移和批量写表。短题以读取、查询和局部修复为主。先对每类求每题平均数，再按你选的任务数占比加权。长短两类内部仍按实测题目分布计算。调整滑块不会重新调用模型。</p>
+<p>严格通过数除以全部任务分钟，保留失败、重试和测试。文件吞吐只统计有交付文件要求的任务及其墙钟。平均任务时间和每个严格通过任务的显卡能耗越低越好。收益列中正号均表示改善。短题、长题通过数展示原有样本，严格率是调整比例后的估算。</p>
+<p>日常组每档实测 36 题，其中一份基线 API 修复耗时 21.89 秒。排除该题会同时排除所有版本和变体的整类任务，只用于敏感性分析。受控组每档 32 题，每个变体均跑过温度 0 和默认采样。带星号的宽度为后续补测。候选之间的小差距不代表统计显著。测试均在隔离环境进行，模型加载和恢复时间另计。</p>
+</details>
+</section>
+<section aria-labelledby="accuracyLabel">
+<div class="stack"><div>
+<h2 id="accuracyLabel">严格失败受提示词影响有多大？</h2>
+<p class="gap">专门选了 6 个 SQL 查询、1 个配置读取和 1 个 API 修复。固定同一个 35B 模型、用户问题和工具，交替使用原提示和加强格式提醒的系统提示。</p>
+<p class="gap note">数字是严格通过题数与 8 题总用时。最终答复环节没有触发宽验证。选题偏向容易多写解释的任务，不能据此推算总体正确率或判断参数量的作用。</p>
+</div>
+<div>
+<table aria-label="原提示和加格式提醒对比">
+<thead><tr><th scope="col">宽度</th><th scope="col">原提示</th><th scope="col">加格式提醒</th></tr></thead>
+<tbody id="format"></tbody></table>
+<p class="gap note">只强调最终一行原值，不写 Markdown、标签或解释。提醒中没有附加答案，判分前也没有删减解释。这组实测与上方滑块无关。</p>
+</div></div>
+</section>
+<section aria-labelledby="streamLabel">
+<div class="stack"><div>
+<h2 id="streamLabel">输出快了，最长停顿也可能变长</h2>
+<p class="gap">这里单列 24 次单路流式直接输出。所有配置的文本与结束原因一致。用时取整组总和，停顿只看可见片段之间的最长间隔。</p>
+<p class="note gap">同一套复制、局部改名和数字序列，关闭思考。基线用第二次加载，已去除首个空角色帧。此表与上方 Agent 配比无关。</p>
+</div>
+<table aria-label="直接流式输出固定负载">
+<thead><tr><th scope="col">宽度</th><th scope="col">用时 s</th><th scope="col">停顿 ms</th><th scope="col">专家</th></tr></thead><tbody id="stream"></tbody>
+</table></div>
+</section>
+<noscript>此表需要 JavaScript。本目录 README.md 中有静态结果。</noscript>
+</main>
+<footer>数据取自同目录的 agents.csv、format.csv 和 direct.csv。DFlash2 spec=8，宽度包含一个锚点。当前部署使用 120 行。</footer>
+<script>
+"use strict";
+const data={"field":{"0":{"long":{"files":12,"joules":5808.172,"n":12,"ok":12,"verified":12,"wall":47.34181,"work":47.34181},"short":{"files":12,"joules":7418.922,"n":24,"ok":18,"verified":12,"wall":76.98609,"work":59.30088}},"32":{"long":{"files":12,"joules":3240.741,"n":12,"ok":12,"verified":12,"wall":28.528460000000003,"work":28.528460000000003},"short":{"files":12,"joules":6474.999,"n":24,"ok":20,"verified":12,"wall":69.05716,"work":51.31066}},"64":{"long":{"files":12,"joules":3869.458,"n":12,"ok":12,"verified":12,"wall":34.96494,"work":34.96494},"short":{"files":12,"joules":6146.637,"n":24,"ok":18,"verified":12,"wall":67.31796,"work":49.77322}},"120":{"long":{"files":12,"joules":2898.161,"n":12,"ok":12,"verified":12,"wall":27.34328,"work":27.34328},"short":{"files":12,"joules":6225.34,"n":24,"ok":17,"verified":12,"wall":67.74273,"work":49.89497}}},"fieldOmit":{"0":{"long":{"files":12,"joules":5808.172,"n":12,"ok":12,"verified":12,"wall":47.34181,"work":47.34181},"short":{"files":9,"joules":4417.354,"n":21,"ok":17,"verified":9,"wall":41.60701,"work":23.9218}},"32":{"long":{"files":12,"joules":3240.741,"n":12,"ok":12,"verified":12,"wall":28.528460000000003,"work":28.528460000000003},"short":{"files":9,"joules":4966.397,"n":21,"ok":17,"verified":9,"wall":45.57855,"work":27.83205}},"64":{"long":{"files":12,"joules":3869.458,"n":12,"ok":12,"verified":12,"wall":34.96494,"work":34.96494},"short":{"files":9,"joules":4858.151,"n":21,"ok":16,"verified":9,"wall":45.70284,"work":28.1581}},"120":{"long":{"files":12,"joules":2898.161,"n":12,"ok":12,"verified":12,"wall":27.34328,"work":27.34328},"short":{"files":9,"joules":4879.504,"n":21,"ok":17,"verified":9,"wall":45.34426,"work":27.4965}}},"format":[{"final_wide_a":0.0,"final_wide_b":0.0,"n":8.0,"ready_a":8.0,"ready_b":8.0,"seconds_a":20.24628,"seconds_b":16.01836,"strict_a":1.0,"strict_b":8.0,"width":0.0},{"final_wide_a":0.0,"final_wide_b":0.0,"n":8.0,"ready_a":8.0,"ready_b":8.0,"seconds_a":20.4951,"seconds_b":16.67117,"strict_a":1.0,"strict_b":8.0,"width":120.0}],"mix":{"0":{"long":{"files":16,"joules":6461.165,"n":16,"ok":12,"verified":16,"wall":67.62626,"work":67.62626},"short":{"files":12,"joules":5544.93,"n":16,"ok":9,"verified":12,"wall":62.80277,"work":55.22062}},"32":{"long":{"files":16,"joules":4993.197,"n":16,"ok":13,"verified":16,"wall":57.65711,"work":57.65711},"short":{"files":12,"joules":5709.282,"n":16,"ok":10,"verified":12,"wall":64.05203,"work":55.09874}},"40":{"long":{"files":16,"joules":5415.937,"n":16,"ok":13,"verified":16,"wall":61.33962,"work":61.33962},"short":{"files":12,"joules":5626.3460000000005,"n":16,"ok":12,"verified":12,"wall":63.27187,"work":54.94454}},"64":{"long":{"files":16,"joules":4700.78,"n":16,"ok":12,"verified":16,"wall":56.41464,"work":56.41464},"short":{"files":12,"joules":5946.7480000000005,"n":16,"ok":11,"verified":12,"wall":66.35782,"work":56.659710000000004}},"96":{"long":{"files":16,"joules":4703.519,"n":16,"ok":12,"verified":16,"wall":56.6273,"work":56.6273},"short":{"files":12,"joules":5200.212,"n":16,"ok":11,"verified":12,"wall":60.537040000000005,"work":51.61253}},"120":{"long":{"files":16,"joules":4438.964,"n":16,"ok":14,"verified":16,"wall":54.46817,"work":54.46817},"short":{"files":12,"joules":5253.131,"n":16,"ok":9,"verified":12,"wall":61.50131,"work":52.75084}},"232":{"long":{"files":16,"joules":4734.401,"n":16,"ok":12,"verified":16,"wall":58.69263,"work":58.69263},"short":{"files":12,"joules":5769.933,"n":16,"ok":12,"verified":12,"wall":66.01796,"work":55.44262}}},"mixOmit":{"0":{"long":{"files":16,"joules":6461.165,"n":16,"ok":12,"verified":16,"wall":67.62626,"work":67.62626},"short":{"files":8,"joules":4161.919,"n":12,"ok":8,"verified":8,"wall":36.54639,"work":28.96424}},"32":{"long":{"files":16,"joules":4993.197,"n":16,"ok":13,"verified":16,"wall":57.65711,"work":57.65711},"short":{"files":8,"joules":4455.404,"n":12,"ok":8,"verified":8,"wall":38.7063,"work":29.75301}},"40":{"long":{"files":16,"joules":5415.937,"n":16,"ok":13,"verified":16,"wall":61.33962,"work":61.33962},"short":{"files":8,"joules":4187.739,"n":12,"ok":8,"verified":8,"wall":36.5851,"work":28.25777}},"64":{"long":{"files":16,"joules":4700.78,"n":16,"ok":12,"verified":16,"wall":56.41464,"work":56.41464},"short":{"files":8,"joules":4545.795,"n":12,"ok":8,"verified":8,"wall":39.87499,"work":30.17688}},"96":{"long":{"files":16,"joules":4703.519,"n":16,"ok":12,"verified":16,"wall":56.6273,"work":56.6273},"short":{"files":8,"joules":3965.311,"n":12,"ok":8,"verified":8,"wall":35.31028,"work":26.38577}},"120":{"long":{"files":16,"joules":4438.964,"n":16,"ok":14,"verified":16,"wall":54.46817,"work":54.46817},"short":{"files":8,"joules":3829.147,"n":12,"ok":8,"verified":8,"wall":34.66063,"work":25.91016}},"232":{"long":{"files":16,"joules":4734.401,"n":16,"ok":12,"verified":16,"wall":58.69263,"work":58.69263},"short":{"files":8,"joules":4531.308,"n":12,"ok":8,"verified":8,"wall":40.60801,"work":30.03267}}},"stream":[{"buffer":247.1,"count":24.0,"experts":5075.0,"ok":24.0,"seconds":62.660942,"visible_max_ms":23.5782,"width":0.0},{"buffer":251.4,"count":24.0,"experts":5072.0,"ok":24.0,"seconds":36.045409,"visible_max_ms":50.2972,"width":32.0},{"buffer":421.8,"count":24.0,"experts":4966.0,"ok":24.0,"seconds":30.64538,"visible_max_ms":75.3054,"width":64.0},{"buffer":720.0,"count":24.0,"experts":4780.0,"ok":24.0,"seconds":28.304848,"visible_max_ms":99.1332,"width":120.0},{"buffer":1316.4,"count":24.0,"experts":4403.0,"ok":24.0,"seconds":27.827207,"visible_max_ms":142.2388,"width":232.0}]};
+const $=id=>document.getElementById(id);
+let actual=true,metric="strict";
+const names={strict:"严格通过/分",file:"合格文件/分",wall:"秒/题",joules:"焦耳/通过"};
+const num=(x,n=2)=>x.toFixed(n);
+const label=w=>+w?w+" 行":"基线";
+function metrics(g,q){
+  const mean=k=>(1-q)*g.short[k]/g.short.n+q*g.long[k]/g.long.n;
+  return {strict:60*mean("ok")/mean("wall"),file:60*mean("verified")/mean("work"),
+          wall:mean("wall"),joules:mean("joules")/mean("ok"),rate:mean("ok")};
+}
+function render(){
+  const name=$("set").value,omit=$("omit").checked,s=data[name+(omit?"Omit":"")];
+  const n=s[0].short.n+s[0].long.n,q=actual?s[0].long.n/n:Number($("share").value)/100;
+  if(actual)$("share").value=q*100;
+  const percent=Number(num(q*100,2))+"%";
+  $("percent").textContent=percent;
+  $("share").setAttribute("aria-valuetext",percent);
+  $("reset").setAttribute("aria-pressed",String(actual));
+  for(const el of document.querySelectorAll("[data-q]"))el.setAttribute("aria-pressed",String(!actual&&Math.abs(q*100-Number(el.dataset.q))<.001));
+  for(const el of document.querySelectorAll("[data-m]"))el.setAttribute("aria-pressed",String(el.dataset.m===metric));
+  const rows=Object.entries(s).map(([w,g])=>({w,g,...metrics(g,q)}));
+  const ref=rows.find(r=>r.w==="0")[metric],max=Math.max(...rows.map(r=>r[metric]));
+  const lower=metric==="wall"||metric==="joules";
+  for(const r of rows)r.improvement=(r[metric]/ref-1)*(lower?-1:1);
+  const best=rows.reduce((a,b)=>b.improvement>a.improvement?b:a);
+  const detail={strict:"每分钟严格通过 "+num(best.strict)+" 题",file:"每分钟完成 "+num(best.file)+" 项文件交付",wall:"平均每题用时 "+num(best.wall)+" 秒",joules:"每次严格通过消耗 "+num(best.joules)+" 焦耳"};
+  const msg=best.improvement<.0005?"本组基线占优或差距小于 0.05%。":label(best.w)+"，"+detail[metric]+"，比基线"+(lower?"减少 ":"提高 ")+num(best.improvement*100,1)+"%。";
+  $("lead").textContent=msg;
+  $("context").textContent=(actual?"实测配比":"按比例估算")+" · 每档 "+n+" 个样本 · "+(omit?"已排除整类 API 修复题":"包含全部题目和重试")+" · "+names[metric]+(lower?"越低越好":"越高越好");
+  $("unit").textContent=names[metric];
+  $("agents").innerHTML=rows.map(r=>{
+    const x=Math.abs(r.improvement)<.0005?0:r.improvement;
+    const extra=name==="mix"?["40","96"].includes(r.w):r.w==="64";
+    return '<tr class="'+(+r.w?'':'base')+'"><td>'+label(r.w)+(extra?'<small> *</small>':'')+'</td>'+
+      '<td class="track" aria-hidden="true"><div class="bar"><div class="level" style="width:'+num(r[metric]/max*100)+'%"></div><i class="tick" style="left:'+num(ref/max*100)+'%"></i></div></td>'+
+      '<td class="number">'+num(r[metric])+'</td><td class="'+(x>0?'pos':x<0?'neg':'')+'">'+(+r.w?(x>0?'+':'')+num(x*100,1)+'%':'—')+'</td>'+
+      '<td class="mid">'+num(r.rate*100,1)+'%</td><td class="wide">'+r.g.short.ok+'/'+r.g.short.n+'</td><td class="wide">'+r.g.long.ok+'/'+r.g.long.n+'</td></tr>';
+  }).join("");
+  $("range-note").textContent="黑色或白色竖线标出基线。正值表示改善。* 为后续补测。"+(name==="field"&&!omit?" 这里的基线含一次 21.89 秒的慢例，建议再看排除后的结果。":"");
+}
+
+$("set").addEventListener("change",()=>{actual=true;render()});
+$("omit").addEventListener("change",render);
+$("share").addEventListener("input",()=>{actual=false;render()});
+$("reset").addEventListener("click",()=>{actual=true;render()});
+for(const el of document.querySelectorAll("[data-q]"))el.addEventListener("click",()=>{actual=false;$("share").value=el.dataset.q;render()});
+for(const el of document.querySelectorAll("[data-m]"))el.addEventListener("click",()=>{metric=el.dataset.m;render()});
+$("format").innerHTML=data.format.map(r=>'<tr><td>'+label(r.width)+'</td><td>'+r.strict_a+'/'+r.n+' · '+num(r.seconds_a)+' s</td><td class="pos">'+r.strict_b+'/'+r.n+' · '+num(r.seconds_b)+' s</td></tr>').join("");
+$("stream").innerHTML=data.stream.sort((x,y)=>x.width-y.width).map(r=>'<tr><td>'+label(r.width)+'</td><td>'+num(r.seconds)+'</td><td>'+num(r.visible_max_ms,1)+'</td><td>'+r.experts+'</td></tr>').join("");
+render();
+</script>
+</body>
+</html>
