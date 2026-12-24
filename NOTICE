@@ -8,7 +8,7 @@
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) 基座模型 | Apache-2.0 | 阿里云 / Hugging Face |
 | [Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) NVFP4 权重包 | 跟随基座模型（Apache-2.0） | Hugging Face / ModelScope |
 
-[共享池和宽投机补丁](profiles/pool4/)基于 Basalt v0.9.0。序列预测、相应测试和 GDN 提交路径参考或改编自 [huimengya/basalt-5060ti-turbo](https://github.com/huimengya/basalt-5060ti-turbo/tree/7d280fc28708bc6101f6ea5456f31590f9c8d1bc)。两个上游版本所附的 MIT 许可文本一致，完整副本见 [BASALT-LICENSE.txt](profiles/pool4/BASALT-LICENSE.txt)。
+[共享池和宽投机补丁](profiles/pool4/)当前基于 [Basalt v0.11.0](https://github.com/jesdga95/basalt/tree/14a54d72362ff3c92d15acc19fd3054cf20bc3b6)。历史补丁和 [Agent 纯文本测试输入](profiles/pool4/wide/fixtures/)沿用 [Basalt v0.9.0](https://github.com/jesdga95/basalt/tree/v0.9.0/serve/api)。序列预测、相应测试和 GDN 提交路径参考或改编自 [huimengya/basalt-5060ti-turbo](https://github.com/huimengya/basalt-5060ti-turbo/tree/7d280fc28708bc6101f6ea5456f31590f9c8d1bc)。两个上游版本所附的 MIT 许可文本一致，完整副本见 [BASALT-LICENSE.txt](profiles/pool4/BASALT-LICENSE.txt)。
 
 官方发行包内的许可与第三方声明见 `runtime/LICENSE` 和 `runtime/THIRD_PARTY_LICENSES`。
 

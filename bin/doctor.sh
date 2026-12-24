@@ -37,10 +37,10 @@ else
   failc "libstdc++ 缺少 GLIBCXX_3.4.32（需要 GCC 13+ 运行时）"
 fi
 
-if have python3 && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then
+if have python3 && python3 -c 'import sys; sys.exit(0 if (3, 12) <= sys.version_info < (3, 15) else 1)'; then
   pass "Python $(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
 else
-  failc "需要 Python 3.12+"
+  failc "需要 Python 3.12 至 3.14"
 fi
 
 section "2. 显卡与驱动"

@@ -25,6 +25,16 @@ SCHEMAS = {
 }
 
 
+def read_fixture(module, source):
+    # Keep the same input bytes across engine releases. These modules are read as text only.
+    path = (source / "serve/api" / f"{module}.py" if source is not None
+            else Path(__file__).with_name("fixtures") / f"{module}.py.txt")
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != FIXTURES[module][1]:
+        raise ValueError(f"Unexpected {module}.py revision")
+    return content.decode("utf-8")
+
+
 def tool_spec(name):
     desc, args = SCHEMAS[name]
     params = dict(type="object", properties={k: dict(type="string") for k in args},
@@ -170,7 +180,7 @@ def run(task, args, key, variant):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, default=Path("results/pool4/basalt-0.9.0"))
+    parser.add_argument("--source", type=Path, help="Override the bundled, hash-checked Basalt v0.9.0 benchmark inputs")
     parser.add_argument("--port", type=int, default=18091)
     parser.add_argument("--key-file", type=Path, default=Path("results/pool4/api-key"))
     parser.add_argument("--quick", action="store_true", help="One logs.py task instead of nine tasks")
@@ -181,14 +191,12 @@ def main():
     key = args.key_file.read_text().strip()
     failed = 0
     for variant in (6, 7, 8):
-        for module, (function, digest) in FIXTURES.items():
+        for module, (function, _) in FIXTURES.items():
             if args.quick and (variant != 6 or module != "logs"):
                 continue
-            content = (args.source / "serve/api" / f"{module}.py").read_bytes()
-            if hashlib.sha256(content).hexdigest() != digest:
-                raise ValueError(f"Unexpected {module}.py revision")
+            content = read_fixture(module, args.source)
             with TemporaryDirectory() as tmp:
-                task = Task(Path(tmp), module, function, content.decode(), variant)
+                task = Task(Path(tmp), module, function, content, variant)
                 result = run(task, args, key, variant)
             print(json.dumps(dict(task="clone_" + module, **result)), flush=True)
             failed += not result["ok"]

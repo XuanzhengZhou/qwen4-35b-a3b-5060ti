@@ -1,6 +1,8 @@
-# 120 行宽投机的测试方法和数据
+# Basalt 0.9.0 的 120 行实验与历史数据
 
-2026 年 12 月 24 日，单张 RTX 5060 Ti 16 GB，本机 Qwen4-35B-A3B Uncensored NVFP4 权重。使用同一套 16 槽、4M 共享 KV 和 `spec=8` 配置。[首页结果](../../../README.md) · [复现构建](../README.md#复现构建) · [离线交互图](dashboard.html)
+本页表格均为 0.9.0 的历史结果。当前版本见 [Basalt 0.11.0 数据与复测步骤](v0.11.0/README.md)。
+
+2026 年 12 月 24 日，单张 RTX 5060 Ti 16 GB，本机 Qwen4-35B-A3B Uncensored NVFP4 权重。使用同一套 16 槽、4M 共享 KV 和 `spec=8` 配置。[历史结果](v0.9.0.md) · [0.9.0 复现构建](https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti/blob/cb6e70a610b9ebc9d5ebad835ec491f4f5c9a0d5/profiles/pool4/README.md) · [离线交互图](dashboard.html)
 
 ## 先验证数据
 
@@ -16,7 +18,7 @@ python3 -B -m unittest discover -s profiles/pool4/wide -v
 
 ## 用本地模型复测
 
-先按[指南](../README.md#复现构建)运行独立服务。默认使用 `127.0.0.1:18091` 和 `results/pool4/api-key`。以下三条命令在客户端运行，输出 JSONL 统计，不保存模型正文。对照时每个配置单独加载，记录服务端缓存命中和客户端是否经过网关。
+先按[旧版指南](https://github.com/XuanzhengZhou/qwen4-35b-a3b-5060ti/blob/cb6e70a610b9ebc9d5ebad835ec491f4f5c9a0d5/profiles/pool4/README.md)运行独立服务。默认使用 `127.0.0.1:18091` 和 `results/pool4/api-key`。以下三条命令在客户端运行，输出 JSONL 统计，不保存模型正文。对照时每个配置单独加载，记录服务端缓存命中和客户端是否经过网关。
 
 ```bash
 python3 profiles/pool4/wide/replay.py
@@ -26,9 +28,9 @@ python3 profiles/pool4/bench.py --seed 1912 4x1 16x1 32x1
 
 - [replay.py](replay.py) 复现下面全部 24 次直接输出和对应的评分。加 `--quick` 只跑两次。通过 API 发起请求到流结束记为 `http_s`。
 - [agent.py](agent.py) 复现日常组中的 **9 个整文件复制任务**。程序核对 Basalt 源码摘要，允许模型读取原文件、写临时目标文件并运行文本比对。生成的程序不会执行。最多 8 轮，文件验证成功且最终只答 `PASS` 才算严格通过。默认使用 high 和默认采样。加 `--quick --greedy` 可运行固定种子的单题检查。其他 Agent 任务在下方提供逐题计数和评分说明，未随脚本分发全部任务环境。
-- [bench.py](../bench.py) 复测首页的长文。随机数字用于填充上下文，任务无需检索。生成速度按引擎计时，端到端吞吐含预填和排队。草稿接受率为 `draft_n_accepted / draft_n`。[逐请求计时](long.jsonl)
+- [bench.py](../bench.py) 复测 0.9.0 的长文。随机数字用于填充上下文，任务无需检索。生成速度按引擎计时，端到端吞吐含预填和排队。草稿接受率为 `draft_n_accepted / draft_n`。[逐请求计时](long.jsonl)
 
-在新服务空闲时用上述脚本直连复验。整文件复制严格通过 9/9，37 次模型请求合计 22.39 秒，文件验证 9/9。直接输出通过 24/24，HTTP 用时合计 26.50 秒，输出摘要和隔离组的 120 行结果逐项相同。线上复验逐题确认空闲，等待时间未计入。缓存、网关与计时范围和隔离测量不同，未把这组结果并入加速比。[上线复验](live.csv)
+在 0.9.0 服务空闲时用上述脚本直连复验。整文件复制严格通过 9/9，37 次模型请求合计 22.39 秒，文件验证 9/9。直接输出通过 24/24，HTTP 用时合计 26.50 秒，输出摘要和隔离组的 120 行结果逐项相同。线上复验逐题确认空闲，等待时间未计入。缓存、网关与计时范围和隔离测量不同，未把这组结果并入加速比。[上线复验](live.csv)
 
 ## Agent 测量方法
 

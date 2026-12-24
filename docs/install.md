@@ -1,5 +1,7 @@
 # 安装与离线部署
 
+以下说明适用于 [Basalt v0.11.0 官方包](https://github.com/jesdga95/basalt/releases/tag/v0.11.0)及三档普通配置。使用 4M 共享池与 120 行宽投机请直接查看[源码构建指南](../profiles/pool4/README.md)。
+
 本文覆盖 `install.sh` 背后做的事、手工安装、离线/内网部署、systemd 服务与卸载。
 
 ## 0. 支持矩阵
@@ -11,7 +13,7 @@
 | 显存 | ≥ 16 GB（RTX 5060 Ti 是下限） |
 | 驱动 | ≥ 580.95.05（R580 分支） |
 | CUDA | 13 运行库（cudart、cuBLAS） |
-| Python | 3.12+，带 `venv` |
+| Python | 3.12 至 3.14，带 `venv` |
 | 内存 | 32 GB 可跑 `lite`；64 GB 推荐 |
 | 磁盘 | 55 GB 空闲（模型 34.4 GB + 运行时/环境/缓存） |
 
@@ -56,7 +58,7 @@ cd qwen4-35b-a3b-5060ti
 它会做这些事：
 
 1. **预检**：glibc、`GLIBCXX_3.4.32`、驱动、compute capability、显存、Python、内存、磁盘；
-2. **运行时**：从 GitHub Release 下载 `basalt-v0.9.0-linux-x64.tar.gz`（102 MB），
+2. **运行时**：从 GitHub Release 下载 `basalt-v0.11.0-linux-x64.tar.gz`（111 MB），
    校验 SHA-256 后解压到 `runtime/`；
 3. **Python 环境**：`python3 -m venv .venv`，安装 `runtime/pyproject.toml` 中的项目依赖
    和 `huggingface_hub[cli]`；
@@ -92,21 +94,21 @@ pip 镜像：
 GitHub Release 下载慢时，可以手动下载压缩包再用 `--runtime-archive`：
 
 ```bash
-./install.sh --runtime-archive ~/Downloads/basalt-v0.9.0-linux-x64.tar.gz
+./install.sh --runtime-archive ~/Downloads/basalt-v0.11.0-linux-x64.tar.gz
 ```
 
 ### 2.3 离线 / 内网
 
 准备三样东西：
 
-1. `basalt-v0.9.0-linux-x64.tar.gz`（GitHub Release，102 MB）；
+1. `basalt-v0.11.0-linux-x64.tar.gz`（GitHub Release，111 MB）；
 2. `Qwen4-35B-A3B-NVFP4.basalt`（34.4 GB）；
 3. 能联网的机器先跑一次 `pip download`，或者把整个 `.venv/` 打包带过去。
 
 ```bash
-# 联网机器，先解压 0.9.0 运行时
+# 联网机器，先解压 0.11.0 运行时
 mkdir -p runtime
-tar -xzf basalt-v0.9.0-linux-x64.tar.gz -C runtime --strip-components=1
+tar -xzf basalt-v0.11.0-linux-x64.tar.gz -C runtime --strip-components=1
 python3 -m venv .venv
 .venv/bin/python -c 'import tomllib; print(*tomllib.load(open("runtime/pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > runtime/requirements.txt
 .venv/bin/pip download -r runtime/requirements.txt -d wheels/
@@ -114,7 +116,7 @@ python3 -m venv .venv
 
 # 离线机器
 export PIP_NO_INDEX=1 PIP_FIND_LINKS="$PWD/wheels"
-./install.sh --runtime-archive ./basalt-v0.9.0-linux-x64.tar.gz \
+./install.sh --runtime-archive ./basalt-v0.11.0-linux-x64.tar.gz \
              --model-path ./Qwen4-35B-A3B-NVFP4.basalt \
              --source none
 ```
@@ -168,7 +170,8 @@ journalctl --user -u qwen4-5060ti.service -f
 # 1) 运行时
 mkdir -p runtime
 curl -fL -o /tmp/basalt.tar.gz \
-  https://github.com/jesdga95/basalt/releases/download/v0.9.0/basalt-v0.9.0-linux-x64.tar.gz
+  https://github.com/jesdga95/basalt/releases/download/v0.11.0/basalt-v0.11.0-linux-x64.tar.gz
+echo "393250d0c20e77e64867fb1edc11b9703d5d31d4ea129343b500070515854fdc  /tmp/basalt.tar.gz" | sha256sum -c -
 tar -xzf /tmp/basalt.tar.gz -C runtime --strip-components=1
 
 # 2) Python
@@ -193,13 +196,14 @@ cp config/full.json config.json
 
 ## 5. 升级与卸载
 
+普通版升级前等待空闲并停服，备份 `config.json`、`env.sh`、`runtime/` 和 `.venv/`。重跑安装脚本会根据参数生成配置。检测到共享池或宽投机配置时脚本会停止，以免覆盖定制版。通过 `--runtime-archive` 提供默认版本时也会核对官方 SHA-256。
+
 ```bash
 # 升级运行时，模型不动
-./install.sh --basalt-version 0.9.0 --skip-model
+./install.sh --basalt-version 0.11.0 --skip-model
 
-# 回滚
-./install.sh --basalt-version 0.7.2 --skip-model
-./bin/stop.sh && ./bin/start.sh
+# 如需回退，停服后恢复原先备份的整套文件，再启动
+./bin/start.sh
 
 # 卸载运行时/venv/日志，保留 34 GB 模型
 ./uninstall.sh
@@ -209,7 +213,7 @@ cp config/full.json config.json
 ```
 
 `--basalt-version` 指定非默认版本时不会校验 SHA-256，
-生产环境建议固定使用默认的 0.9.0。
+生产环境建议固定使用默认的 0.11.0。
 
 ## 6. 安全默认值
 

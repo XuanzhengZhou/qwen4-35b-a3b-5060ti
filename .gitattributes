@@ -4,3 +4,6 @@
 *.jpg binary
 
 *.patch whitespace=-blank-at-eol,-space-before-tab
+
+# Preserve the upstream benchmark input byte-for-byte, including its final blank line.
+profiles/pool4/wide/fixtures/grammar.py.txt text eol=lf whitespace=-blank-at-eof

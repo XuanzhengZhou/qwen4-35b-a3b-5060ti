@@ -9,9 +9,9 @@ export BASALT_ROOT="$ROOT"
 # shellcheck source=bin/common.sh
 source "$ROOT/bin/common.sh"
 
-PINNED_VERSION="0.9.0"
+PINNED_VERSION="0.11.0"
 BASALT_VERSION="$PINNED_VERSION"
-BASALT_SHA256="7fc79fd3fd88f37cc8d3327cb806718020ac53d316eb7b52901302c729c4e37c"
+BASALT_SHA256="393250d0c20e77e64867fb1edc11b9703d5d31d4ea129343b500070515854fdc"
 MODEL_REPO="jesdga/Qwen4-35B-A3B-Basalt"
 MODEL_FILE="Qwen4-35B-A3B-NVFP4.basalt"
 MODEL_SIZE="34384266513"
@@ -39,10 +39,11 @@ force=0
 usage() {
   cat <<'EOF'
 用法: ./install.sh [选项]
+本脚本安装官方发行包。120 行宽投机与共享池的构建步骤见 profiles/pool4/README.md。
 
 安装流程：
   1. 检查显卡、驱动、glibc、Python、内存与磁盘
-  2. 下载 Basalt v0.9.0 运行时（约 102 MB）
+  2. 下载 Basalt v0.11.0 运行时（约 111 MB）
   3. 创建 Python venv 并安装依赖；缺 CUDA 13 库时自动装进 venv（免 root）
   4. 下载 Qwen4-35B-A3B NVFP4 权重（约 34.4 GB，断点续传）
   5. 按内存档位生成 config.json 与 env.sh
@@ -54,7 +55,7 @@ usage() {
   --hf-mirror URL      使用 Hugging Face 镜像，例如 https://hf-mirror.com
   --model-path PATH    复用已有的 .basalt 权重（软链，不再下载）
   --runtime-archive F  使用本地的 Basalt linux-x64 压缩包
-  --basalt-version V   指定 Basalt 版本（默认 0.9.0；非默认版本不校验 SHA-256）
+  --basalt-version V   指定 Basalt 版本（默认 0.11.0；非默认版本不校验 SHA-256）
   --alias NAME         API 里的模型名（默认 qwen4-35b-a3b）
   --host HOST          监听地址（默认 127.0.0.1；局域网用 0.0.0.0 并设 --api-key）
   --port PORT          监听端口（默认 8091）
@@ -179,10 +180,10 @@ preflight() {
   (( vram >= 15000 )) || die "显存 ${vram} MiB 不足；本项目针对 16 GB 的 RTX 5060 Ti。"
 
   have python3 || die "未找到 python3"
-  python3 - <<'PY' || die "Python 版本或 venv 支持不满足要求（需要 3.12+，Ubuntu: apt install python3.12-venv）"
+  python3 - <<'PY' || die "Python 版本或 venv 支持不满足要求（需要 3.12 至 3.14，Ubuntu: apt install python3.12-venv）"
 import ensurepip, sys, venv  # noqa: F401
-if sys.version_info < (3, 12):
-    sys.exit(f"Python {sys.version_info.major}.{sys.version_info.minor} < 3.12")
+if not (3, 12) <= sys.version_info < (3, 15):
+    sys.exit(f"Python {sys.version_info.major}.{sys.version_info.minor} 不在支持范围 3.12 至 3.14")
 PY
   ok "Python $(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
 
@@ -268,7 +269,7 @@ install_runtime() {
   if [[ -x "$RUNTIME/bin/basalt" ]]; then
     local current
     current="$("$RUNTIME/bin/basalt" --version 2>/dev/null || true)"
-    if [[ "$current" == "v$BASALT_VERSION" ]]; then
+    if [[ "${current%% *}" == "v$BASALT_VERSION" ]]; then
       ok "已安装 $current"
       return 0
     fi
@@ -286,11 +287,11 @@ install_runtime() {
     else
       info "复用已下载的压缩包 $archive"
     fi
-    if [[ -n "$BASALT_SHA256" ]]; then
-      verify_sha256 "$archive" "$BASALT_SHA256" "Basalt 压缩包"
-    else
-      warn "未固定 v$BASALT_VERSION 的 SHA-256，跳过校验"
-    fi
+  fi
+  if [[ -n "$BASALT_SHA256" ]]; then
+    verify_sha256 "$archive" "$BASALT_SHA256" "Basalt 压缩包"
+  else
+    warn "未固定 v$BASALT_VERSION 的 SHA-256，跳过校验"
   fi
 
   [[ "$ROOT" != "/" ]] || die "拒绝在 / 下操作"
@@ -582,6 +583,11 @@ if (( check_only )); then
     echo "正式安装：./install.sh"
   fi
   exit 0
+fi
+
+# A stock install would replace both the custom binary and the pool configuration.
+if [[ -f "$ROOT/config.json" ]] && grep -Eq 'qsa_pool_k=[1-9]|wide_copy=[1-9]' "$ROOT/config.json"; then
+  die "检测到自定义共享池或宽投机配置。请按 profiles/pool4/README.md 升级，或在独立目录安装官方版。"
 fi
 
 mkdir -p "$ROOT/.cache" "$ROOT/logs" "$ROOT/run" "$ROOT/models"

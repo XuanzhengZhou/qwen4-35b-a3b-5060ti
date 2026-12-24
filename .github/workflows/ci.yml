@@ -30,7 +30,15 @@ jobs:
           done
 
       - name: python syntax
-        run: python3 -m py_compile scripts/bench.py
+        run: python3 -m py_compile scripts/bench.py profiles/pool4/*.py profiles/pool4/wide/*.py
+
+      - name: verify the pinned source patch
+        run: python3 -B profiles/pool4/prepare.py
+
+      - name: test and verify the benchmark tables
+        run: |
+          python3 -B -m unittest discover -s profiles/pool4/wide
+          python3 -B profiles/pool4/wide/verify.py
 
       - name: config templates
         run: |

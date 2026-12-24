@@ -67,7 +67,7 @@ sudo apt install -y python3.12-venv
 
 ```bash
 # 浏览器/代理下载后
-./install.sh --runtime-archive ~/Downloads/basalt-v0.9.0-linux-x64.tar.gz
+./install.sh --runtime-archive ~/Downloads/basalt-v0.11.0-linux-x64.tar.gz
 ```
 
 ### 模型下载中断
